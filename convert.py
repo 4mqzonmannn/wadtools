@@ -2,6 +2,8 @@ import os
 import json
 import sys
 import zipfile
+import bisect
+import re
 from shutil import rmtree
 from msvcrt import getch
 import ctypes
@@ -9,8 +11,13 @@ import traceback
 from datetime import datetime
 
 lastfile = "N/A"
-version = "Final"
-date = "November 5th, 2019"
+version = "Final-fork1"
+date = "August 20th, 2026"
+
+#Characters Windows refuses in a file name. Titles straight out of .mc files
+#regularly contain ':' or '?', which used to crash the program while compressing.
+def sanitize(name):
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip(' .') or 'Untitled'
 
 try:
     ctypes.windll.kernel32.SetConsoleTitleW(f"Malody to osu!mania Converter v{version}") #https://stackoverflow.com/questions/7387276
@@ -96,6 +103,7 @@ try:
                 #https://stackoverflow.com/questions/2865278
     
     def convert(i, bgtmp, soundtmp):
+        global lastfile
         lastfile = f'{i} (Crashed while reading)'
 
         try:
@@ -111,21 +119,22 @@ try:
             return 1
 
         ms = lambda beats, bpm, offset: 1000*(60/bpm)*beats+offset
-        beat = lambda beat: beat[0] + beat[1]/beat[2] #beats = [measure, nth beat, divisor]
+        #beats = [measure, nth beat, divisor]. Malody writes the divisor as 0 whenever the
+        #numerator is 0, so guard the division instead of trusting the file.
+        beat = lambda b: b[0] + (b[1]/b[2] if b[2] else 0)
         col = lambda column, keys: int(512*(2*column+1)/(2*keys))
 
-        SVMap = False
-            
         line = mcFile['time']
         meta = mcFile['meta']
         note = mcFile['note']
-        if 'effect' in mcFile and len(mcFile['effect'])>0:
-            sv = mcFile['effect']
-            SVMap = True
+        sv = mcFile.get('effect') or []
         soundnote = {}
-    
-        keys = meta["mode_ext"]["column"]
-    
+
+        keys = meta.get("mode_ext",{}).get("column",0)
+        if not keys:
+            print(f"[!] KeyWarning: {os.path.basename(i)} does not declare a key count. Ignoring...")
+            return 1
+
         for x in note:
             if x.get('type',0):
                 soundnote = x
@@ -141,7 +150,30 @@ try:
                 bpmoffset.append(ms(beat(x['beat'])-beat(lastbeat),line[j]['bpm'],bpmoffset[j]))
                 j+=1
                 lastbeat=x['beat']
-    
+
+        if any(b<=0 for b in bpm):
+            print(f"[!] BPMWarning: {os.path.basename(i)} contains a non-positive BPM. Ignoring...")
+            return 1
+
+        #Absolute beat of every timing line, so a beat can be mapped onto its BPM section
+        #with a binary search instead of rescanning the whole list per note.
+        linebeat = [beat(b['beat']) for b in line]
+        def section(bt):
+            return max(0, bisect.bisect_right(linebeat, bt) - 1)
+        def at(bt):  #beat -> absolute time in ms
+            j = section(bt)
+            return ms(bt - linebeat[j], bpm[j], bpmoffset[j])
+
+        #Notes store their position as [beat, numerator, denominator], but the effect array
+        #uses a [bar, beat within bar, 1/48th of a beat] grid instead - the carry runs
+        #[36,3,47] -> [37,0,0]. Reading an effect as a fraction collapses an entire SV ramp
+        #onto one timestamp, so take whichever reading actually moves forwards in time and
+        #fall back to the fraction when both do, which keeps older charts working.
+        sign = int(line[0].get('sign',4)) or 4
+        svfrac = [beat(n['beat']) for n in sv]
+        svgrid = [n['beat'][0]*sign + n['beat'][1] + n['beat'][2]/48 for n in sv]
+        svbeat = svgrid if (svfrac != sorted(svfrac) and svgrid == sorted(svgrid)) else svfrac
+
         global title, artist #I know using global is a bad practice but c'mon
         title = meta["song"]["title"]
         artist = meta["song"]["artist"]
@@ -150,12 +182,23 @@ try:
         titleorg = meta['song'].get('titleorg',title)
         artistorg = meta['song'].get('artistorg',artist)
     
-        background = meta["background"]
+        background = meta.get("background","")
         if not background=="": bgtmp.append(f'{os.path.dirname(i)}\\{background}')
-        sound = soundnote["sound"]
+        sound = soundnote.get("sound","")
         if not sound=="": soundtmp.append(f'{os.path.dirname(i)}\\{sound}')
         creator = meta["creator"]
         version = meta["version"]
+
+        #Per-note hitsound samples sit next to the .mc and have to travel with the mapset,
+        #otherwise the .osu points at files that never made it into the .osz.
+        for n in note:
+            hit = n.get('sound')
+            if hit and not n.get('type',0):
+                soundtmp.append(f'{os.path.dirname(i)}\\{hit.replace(chr(34),"")}')
+
+        #osu! identifies a difficulty by its file name, so give it the name osu! expects
+        #rather than "<mc file name>.mc.osu".
+        osuname[i] = f'{sanitize(artist)} - {sanitize(title)} ({sanitize(creator)}) [{sanitize(version)}].osu'
 
         lastfile = f'{i} (Crashed while converting)'
     
@@ -188,7 +231,7 @@ try:
                          f'Creator:{creator}',
                          f'Version:{version}',
                          'Source:Malody',
-                         'Tags:Malody Convert by Jakads',
+                         'Tags:Malody',
                          'BeatmapID:0',
                          'BeatmapSetID:-1',
                          '',
@@ -208,72 +251,103 @@ try:
             osu.write('\n'.join(osuformat))
             #https://thrillfighter.tistory.com/310
     
-            bpmcount = len(bpm)
-            for x in range(bpmcount):
-                osu.write(f'{bpmoffset[x]},{60000/bpm[x]},{int(line[x].get("sign",4))},1,0,0,1,0\n')
+            #osu! expects [TimingPoints] in chronological order. Writing every red line
+            #first and every green line afterwards leaves multi-BPM charts out of order,
+            #so collect both kinds and sort them (red before green on ties).
+            points = []
+            for x in range(len(bpm)):
+                points.append((bpmoffset[x], 0, f'{bpmoffset[x]},{60000/bpm[x]},{int(line[x].get("sign",4))},1,0,0,1,0'))
 
-            if SVMap:
-                for n in sv:
-                    j=0
-    
-                    for b in line:
-                        if beat(b['beat']) > beat(n['beat']):
-                            j+=1
-                        else:
-                            continue
-    
-                    j=bpmcount-j-1
-    
-                    if int(ms(beat(n["beat"]), bpm[j], bpmoffset[j])) >= bpmoffset[0]:
-                        osu.write(f'{ms(beat(n["beat"])-beat(line[j]["beat"]), bpm[j], bpmoffset[j])},-{100/abs(n["scroll"]) if n["scroll"]!=0 else "1E+308"},{int(line[j].get("sign",4))},1,0,0,0,0\n')
-    
-            osu.write('\n\n[HitObjects]')
-    
-            for n in note:
-                if not n.get('type',0) == 0:
+            #Newer Malody releases renamed the scroll velocity key from "scroll" to "scale";
+            #reading only "scroll" made every modern SV chart die with a KeyError.
+            svkey = lambda n: n.get('scroll', n.get('scale', 1))
+            lastsv = None
+            lastsection = None
+            for n, bt in zip(sv, svbeat):
+                if at(bt) < bpmoffset[0]:
                     continue
-                
-                j=0
-                k=0
-    
-                for b in line:
-                    if beat(b['beat']) > beat(n['beat']):
-                        j+=1
-                    else:
-                        continue
-    
-                if not n.get('endbeat') == None:
-                    for b in line:
-                        if beat(b['beat']) > beat(n['endbeat']):
-                            k+=1
-                        else:
-                            continue
-    
-                j=bpmcount-j-1
-                k=bpmcount-k-1
-    
-                if int(ms(beat(n["beat"]), bpm[j], bpmoffset[j])) >= 0:
-                    osu.write(f'\n{col(n["column"], keys)},192,{int(ms(beat(n["beat"])-beat(line[j]["beat"]), bpm[j], bpmoffset[j]))}')
+                j = section(bt)
 
-                    if n.get('endbeat') == None:  #Regular Note
-                        osu.write(',1,0,0:0:0:')
-                    else:  #Long Note
-                        osu.write(f',128,0,{int(ms(beat(n["endbeat"])-beat(line[k]["beat"]), bpm[k], bpmoffset[k]))}:0:0:0:')
-                        
-                    if n.get('sound') == None:
-                        osu.write('0:')
-                    else:  #Hitsound Note
-                        osu.write('{0}:{1}'.format(n['vol'],n['sound'].replace('"','')))
+                #osu!mania reads a green line as beatLength = -100/SV and only honours
+                #0.01x~10x, so clamp here instead of letting the client do it silently.
+                value = svkey(n)
+                value = min(max(abs(value), 0.01), 10) if value else 0.01
+
+                #A red line resets the scroll speed to 1.0x, so the first green line after
+                #one must be written even when its value did not change.
+                if value == lastsv and j == lastsection:
+                    continue
+                lastsv, lastsection = value, j
+
+                points.append((at(bt), 1, f'{at(bt)},{-100/value},{int(line[j].get("sign",4))},1,0,0,0,0'))
+
+            points.sort(key=lambda p: (p[0], p[1]))
+            for p in points:
+                osu.write(f'{p[2]}\n')
+
+            osu.write('\n\n[HitObjects]')
+
+            seen = set()
+            early = 0
+            dupes = 0
+            for n in note:
+                if n.get('type',0):
+                    continue
+
+                #The old build tested the note against an absolute time computed with the
+                #wrong BPM section, which dropped valid notes in multi-BPM charts.
+                start = at(beat(n['beat']))
+                if start < 0:
+                    early += 1
+                    continue
+
+                start = int(start)
+                column = n["column"]
+                if (start, column) in seen:
+                    dupes += 1
+                    continue
+                seen.add((start, column))
+
+                osu.write(f'\n{col(column, keys)},192,{start}')
+
+                end = int(at(beat(n['endbeat']))) if n.get('endbeat') is not None else None
+                if end is None or end <= start:  #Regular Note (or a zero length hold)
+                    osu.write(',1,0,0:0:0:')
+                else:  #Long Note
+                    osu.write(f',128,0,{end}:0:0:0:')
+
+                if n.get('sound') == None:
+                    osu.write('0:')
+                else:  #Hitsound Note
+                    osu.write('{0}:{1}'.format(n.get('vol',100),n['sound'].replace('"','')))
+
+        if early:
+            print(f'[!] TimeWarning: {early} note(s) in {os.path.basename(i)} start before the audio does and were dropped.')
+        if dupes:
+            print(f'[!] NoteWarning: {dupes} overlapping note(s) in {os.path.basename(i)} were merged.')
         return 0
     
     def compress(compressname, name, bglist, soundlist):
-        osz = zipfile.ZipFile(f'{compressname}.osz','w')
-    
+        global lastfile
+        osz = zipfile.ZipFile(f'{sanitize(compressname)}.osz','w')
+
+        taken = set()
         for i in name:
             lastfile = f'{i} (Crashed while compressing)'
-            osz.write(f'{os.path.splitext(i)[0]}.osu', f'{os.path.basename(i)}.osu')
+            #Two difficulties can produce the same name, and a duplicate entry makes the
+            #.osz unimportable, so disambiguate before writing.
+            entry = osuname.get(i, f'{os.path.basename(i)}.osu')
+            if entry in taken:
+                stem, ext = os.path.splitext(entry)
+                n = 2
+                while f'{stem} ({n}){ext}' in taken:
+                    n += 1
+                entry = f'{stem} ({n}){ext}'
+            taken.add(entry)
+
+            osz.write(f'{os.path.splitext(i)[0]}.osu', entry)
             os.remove(f'{os.path.splitext(i)[0]}.osu')
-            print(f'[O] Compressed: {os.path.splitext(i)[0]}.osu')
+            print(f'[O] Compressed: {entry}')
         if not len(bglist)==0:
             for i in bglist:
                 lastfile = f'{i} (Crashed while compressing)'
@@ -291,7 +365,7 @@ try:
                 else:
                     print(f'[!] {os.path.basename(i)} is not found and thus not compressed.')
         osz.close()
-        oszname.append(f'{compressname}.osz')
+        oszname.append(f'{sanitize(compressname)}.osz')
     
     if len(sys.argv)<=1:
         print("(i) Drag .mc or .mcz/.zip files into this program to convert them to .osu or .osz!")
@@ -307,12 +381,12 @@ try:
     zipname = []
     foldername = []
     oszname = []
-    
+    osuname = {}
+
     mctmp = []
     print('(i) Checking file validity . . .\n')
     for x in sys.argv[1:]:
         lastfile = f'{x} (Crashed while checking)'
-        isMCZ = False
         if os.path.isdir(x):
             #zipname.append(os.path.splitext(x)[0])
             #FolderDragged = True
@@ -323,15 +397,10 @@ try:
             mctmp.append(x)
             MCDragged = True
         elif os.path.splitext(x)[1].lower() in [".mcz", ".zip"]:
-            if os.path.splitext(x)[1].lower() == ".mcz":
-                isMCZ = True
-                os.rename(x, f'{os.path.splitext(x)[0]}.zip')
-                x = f'{os.path.splitext(x)[0]}.zip'
-            mcz = zipfile.ZipFile(x)
-            mcz.extractall(os.path.splitext(x)[0])
-            mcz.close()
-            if isMCZ:
-                os.rename(x, f'{os.path.splitext(x)[0]}.mcz')
+            #zipfile does not care about the extension, so there is no need to rename the
+            #user's .mcz back and forth - a crash in between used to leave it as a .zip.
+            with zipfile.ZipFile(x) as mcz:
+                mcz.extractall(os.path.splitext(x)[0])
             zipname.append(os.path.splitext(x)[0])
             ZIPDragged = True
         else:
@@ -382,7 +451,7 @@ try:
             mctmp = []
             filelist = list(recursive_file_gen(folder))
             for files in filelist:
-                if os.path.splitext(files)[1] == ".mc":
+                if os.path.splitext(files)[1].lower() == ".mc":
                     if not convert(files, bgtmp, soundtmp):
                         print(f'[O] Converted: {os.path.basename(files)}')
                         c+=1
