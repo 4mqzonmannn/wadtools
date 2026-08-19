@@ -10,10 +10,22 @@ program, so this fork keeps it working and adds rate difficulties.
 
 ## How to Use
 
-1. **Drag Key Mode .mc files or .mcz/.zip package files into the program.** This will convert all the files you dragged into .osu files in an instant. .osu files will be created right next to .mc files.
-2. **Type the rates you want** (e.g. `1.1 1.2 1.3`) to get a rate difficulty per rate alongside the original, or just press Enter for the original speed only.
-3. You can move the files manually if wanted, but **to compress all .osu files into a mapset(.osz), hit any key.**
-4. .osz files will be created right next to the .exe. **Run the files** to add the charts to osu!.
+`convert.exe` opens a window. Either **drop .mc / .mcz / .zip files onto the program
+icon**, or start it and use **Add files…**.
+
+1. **Tick the rates you want.** Every ticked rate becomes its own difficulty in the same
+   mapset, next to the original. Anything the buttons do not cover goes in the **Custom**
+   box (`1.35, 1.45`).
+2. Press **Convert**.
+
+Your rates and options are saved to `settings.json` next to the program, so converting
+the next chart at the same rates is just "add files, press Convert".
+
+### Console version
+
+`convert.py` is the original drag-and-drop console program and still works the same way:
+drag files onto it, type the rates when asked, press a key to pack the mapsets. Both
+front-ends share `core.py`, so they convert identically.
 
 ## ffmpeg
 
@@ -40,6 +52,14 @@ This might cause some unexpected and possibly disappointing consequences, such a
 
 ## Changelog
 
+### **vFinal-fork2**
+
+* **The program is now a window.** Files can still be dropped onto its icon, but the rates are one click each instead of something to type, and every setting is remembered between runs
+* Pick where the .osz files go, keep the loose .osu files instead of packing them, and turn the mp3 conversion off, all from the window
+* Conversion runs in the background with a progress bar and can be stopped
+* The conversion itself moved into `core.py`, which both the window and the console program drive, so the two cannot drift apart
+* The `Tags` field is now left completely empty
+
 ### **vFinal-fork1**
 
 * **Fixed conversion of charts exported by current Malody builds**, which used to crash before writing a single hit object
@@ -55,7 +75,7 @@ This might cause some unexpected and possibly disappointing consequences, such a
 * File names are sanitized, so a title containing `:` or `?` no longer crashes the program while compressing
 * Crash logs name the file that actually failed
 * .mcz files are no longer renamed to .zip and back, which used to leave them as .zip after a crash
-* Dropped the `Convert by Jakads` tag
+* The `Tags` field is left empty instead of being filled with `Malody Convert by Jakads`
 
 ### **vFinal** (v1.4)
 
