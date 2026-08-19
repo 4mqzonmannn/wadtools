@@ -2,14 +2,30 @@
 
 Converts Malody Key mode charts to osu!mania\
 Roughly coded in python by request\
-Supports all keys (4K~9K)\
-**This project is discontinued and will be merged to [VSRG-Converter](https://github.com/jakads/VSRG-Converter)**
+Supports all keys (4K~9K)
+
+This is a fork of [jakads/malody2osu](https://github.com/jakads/malody2osu), which was
+discontinued in 2019. Charts exported by current Malody builds crash the original
+program, so this fork keeps it working and adds rate difficulties.
 
 ## How to Use
 
 1. **Drag Key Mode .mc files or .mcz/.zip package files into the program.** This will convert all the files you dragged into .osu files in an instant. .osu files will be created right next to .mc files.
-2. You can move the files manually if wanted, but **to compress all .osu files into a mapset(.osz), hit any key.**
-3. .osz files will be created right next to the .exe. **Run the files** to add the charts to osu!.
+2. **Type the rates you want** (e.g. `1.1 1.2 1.3`) to get a rate difficulty per rate alongside the original, or just press Enter for the original speed only.
+3. You can move the files manually if wanted, but **to compress all .osu files into a mapset(.osz), hit any key.**
+4. .osz files will be created right next to the .exe. **Run the files** to add the charts to osu!.
+
+## ffmpeg
+
+The audio of every mapset is converted to **mp3**, and rate difficulties need their own
+sped-up copy of the song, so **ffmpeg** has to be reachable. Either install it and leave
+it on your `PATH`, or drop `ffmpeg.exe` next to this program.
+
+Without ffmpeg the charts still convert, but the audio is packed in whatever format the
+.mc file used and rate difficulties will run against the original, unsped audio.
+
+Rate difficulties keep the original pitch. For a nightcore style pitch shift, set
+`KEEPPITCH = False` at the top of `convert.py`.
 
 ## Disclaimer
 
@@ -18,10 +34,28 @@ Supports all keys (4K~9K)\
 * All the **.mc files** you have dragged in will be compressed into a **single mapset.**
 * All the **.mcz/.zip files** you have dragged in will be compressed into **seperate mapsets.** A mapset per file.
 * In case of negative SVs, absolute value of the SV value is used for conversion.
-* Bare in mind that osu!mania can only interpret SV values between 0.01x and 10x, and any values outside the range are adjusted to 0.01x or 10x by client.\
+* Bare in mind that osu!mania can only interpret SV values between 0.01x and 10x. Values outside that range are clamped during conversion.\
 This might cause some unexpected and possibly disappointing consequences, such as some SV gimmicks in Malody not being converted properly to osu!mania.
+* Rate difficulties only rescale time. HP and OD are left at the values the original chart converted to.
 
 ## Changelog
+
+### **vFinal-fork1**
+
+* **Fixed conversion of charts exported by current Malody builds**, which used to crash before writing a single hit object
+  * `beat()` divided by a divisor that Malody writes as `0` whenever the numerator is `0`
+  * The scroll velocity key was renamed `scroll` -> `scale`, so every SV chart raised a `KeyError`
+* **Fixed SV timing.** The `effect` array uses a `[bar, beat, 1/48th]` grid rather than the `[beat, numerator, denominator]` fraction the `note` array uses, so reading it as a fraction collapsed whole SV ramps onto a single timestamp
+* **Rate difficulties.** Type the rates you want and each one is added to the mapset as its own difficulty, with its own sped-up audio
+* **Audio is always converted to mp3**
+* Notes were tested against an absolute time computed from the wrong BPM section, which dropped valid notes in multi-BPM charts
+* Custom hitsound samples were referenced by the .osu but never packed into the .osz
+* Timing points are emitted in chronological order, and redundant green lines are collapsed
+* Difficulties are named `Artist - Title (Creator) [Version].osu` instead of `<file>.mc.osu`
+* File names are sanitized, so a title containing `:` or `?` no longer crashes the program while compressing
+* Crash logs name the file that actually failed
+* .mcz files are no longer renamed to .zip and back, which used to leave them as .zip after a crash
+* Dropped the `Convert by Jakads` tag
 
 ### **vFinal** (v1.4)
 

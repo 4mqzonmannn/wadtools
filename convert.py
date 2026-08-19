@@ -4,7 +4,8 @@ import sys
 import zipfile
 import bisect
 import re
-from shutil import rmtree
+import subprocess
+from shutil import rmtree, which
 from msvcrt import getch
 import ctypes
 import traceback
@@ -14,10 +15,104 @@ lastfile = "N/A"
 version = "Final-fork1"
 date = "August 20th, 2026"
 
+#Rate difficulties keep the original pitch. Set this to False for a nightcore style
+#pitch shift, where the audio is simply played back faster.
+KEEPPITCH = True
+
 #Characters Windows refuses in a file name. Titles straight out of .mc files
 #regularly contain ':' or '?', which used to crash the program while compressing.
 def sanitize(name):
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip(' .') or 'Untitled'
+
+def ratetag(rate):
+    return f'{rate:g}'
+
+def findffmpeg():
+    exe = which('ffmpeg')
+    if exe:
+        return exe
+    #Fall back to an ffmpeg.exe dropped next to the program.
+    here = os.path.dirname(sys.executable if getattr(sys, 'frozen', False) else os.path.abspath(__file__))
+    local = os.path.join(here, 'ffmpeg.exe')
+    return local if os.path.isfile(local) else None
+
+def tempofilter(rate):
+    #A single atempo instance is only guaranteed to accept 0.5x-2.0x, so chain them.
+    chain = []
+    r = rate
+    while r > 2.0:
+        chain.append('atempo=2.0')
+        r /= 2.0
+    while r < 0.5:
+        chain.append('atempo=0.5')
+        r *= 2.0
+    chain.append(f'atempo={r:.6f}')
+    return ','.join(chain)
+
+FFMPEG = findffmpeg()
+audiocache = {}
+tempfiles = []
+
+def samplerate(src, default=44100):
+    probe = which('ffprobe') or (os.path.join(os.path.dirname(FFMPEG), 'ffprobe.exe') if FFMPEG else None)
+    if not probe or not os.path.isfile(probe):
+        return default
+    try:
+        out = subprocess.run([probe, '-v', 'error', '-select_streams', 'a:0', '-show_entries',
+                              'stream=sample_rate', '-of', 'default=nw=1:nk=1', src],
+                             check=True, capture_output=True, text=True).stdout.strip()
+        return int(out.splitlines()[0])
+    except Exception:
+        return default
+
+def to_mp3(src, rate):
+    """Return an mp3 of src playing at the given rate, transcoding it if needed.
+
+    osu! is happiest with mp3 audio, and a rate difficulty needs its own copy of the
+    song anyway, so both jobs are done here. The result is cached because every
+    difficulty of a mapset points at the same file."""
+    if not os.path.isfile(src):
+        return src
+
+    stem = os.path.splitext(os.path.basename(src))[0]
+    suffix = '' if rate == 1 else f' {ratetag(rate)}x'
+    out = os.path.join(os.path.dirname(src), f'{stem}{suffix}.mp3')
+
+    key = os.path.normcase(os.path.abspath(out))
+    if key in audiocache:
+        return audiocache[key]
+
+    if rate == 1 and os.path.splitext(src)[1].lower() == '.mp3':
+        audiocache[key] = src  #already mp3 at the right speed, re-encoding would only lose quality
+        return src
+
+    if not FFMPEG:
+        print(f'[!] AudioWarning: ffmpeg was not found, so {os.path.basename(src)} is packed as is.')
+        audiocache[key] = src
+        return src
+
+    cmd = [FFMPEG, '-y', '-loglevel', 'error', '-i', src]
+    if rate != 1:
+        if KEEPPITCH:
+            cmd += ['-filter:a', tempofilter(rate)]
+        else:
+            #Nightcore style: speed the samples up and let the pitch rise with them.
+            #asetrate needs the real sample rate of the source, not an assumed one.
+            sr = samplerate(src)
+            cmd += ['-filter:a', f'asetrate={sr}*{rate:.6f},aresample={sr}']
+    cmd += ['-vn', '-c:a', 'libmp3lame', '-q:a', '2', out]
+
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except Exception as e:
+        print(f'[!] AudioWarning: could not transcode {os.path.basename(src)} ({e}). Packing the original.')
+        audiocache[key] = src
+        return src
+
+    tempfiles.append(out)
+    audiocache[key] = out
+    print(f'[O] Audio: {os.path.basename(out)}')
+    return out
 
 try:
     ctypes.windll.kernel32.SetConsoleTitleW(f"Malody to osu!mania Converter v{version}") #https://stackoverflow.com/questions/7387276
@@ -102,7 +197,7 @@ try:
                 yield os.path.join(root, file)
                 #https://stackoverflow.com/questions/2865278
     
-    def convert(i, bgtmp, soundtmp):
+    def convert(i, bgtmp, soundtmp, osutmp):
         global lastfile
         lastfile = f'{i} (Crashed while reading)'
 
@@ -185,7 +280,6 @@ try:
         background = meta.get("background","")
         if not background=="": bgtmp.append(f'{os.path.dirname(i)}\\{background}')
         sound = soundnote.get("sound","")
-        if not sound=="": soundtmp.append(f'{os.path.dirname(i)}\\{sound}')
         creator = meta["creator"]
         version = meta["version"]
 
@@ -196,17 +290,93 @@ try:
             if hit and not n.get('type',0):
                 soundtmp.append(f'{os.path.dirname(i)}\\{hit.replace(chr(34),"")}')
 
-        #osu! identifies a difficulty by its file name, so give it the name osu! expects
-        #rather than "<mc file name>.mc.osu".
-        osuname[i] = f'{sanitize(artist)} - {sanitize(title)} ({sanitize(creator)}) [{sanitize(version)}].osu'
-
         lastfile = f'{i} (Crashed while converting)'
-    
-        with open(f'{os.path.splitext(i)[0]}.osu',mode='w',encoding='utf-8') as osu:
+
+        #Build the chart once at its original speed. A rate difficulty is nothing more
+        #than this same data with every timestamp divided by the rate, so the parsing
+        #work is not repeated per rate.
+
+        #osu! expects [TimingPoints] in chronological order. Writing every red line
+        #first and every green line afterwards leaves multi-BPM charts out of order,
+        #so collect both kinds and sort them (red before green on ties).
+        points = []
+        for x in range(len(bpm)):
+            points.append([bpmoffset[x], 0, bpm[x], int(line[x].get("sign",4))])
+
+        #Newer Malody releases renamed the scroll velocity key from "scroll" to "scale";
+        #reading only "scroll" made every modern SV chart die with a KeyError.
+        svkey = lambda n: n.get('scroll', n.get('scale', 1))
+        lastsv = None
+        lastsection = None
+        for n, bt in zip(sv, svbeat):
+            if at(bt) < bpmoffset[0]:
+                continue
+            j = section(bt)
+
+            #osu!mania reads a green line as beatLength = -100/SV and only honours
+            #0.01x~10x, so clamp here instead of letting the client do it silently.
+            value = svkey(n)
+            value = min(max(abs(value), 0.01), 10) if value else 0.01
+
+            #A red line resets the scroll speed to 1.0x, so the first green line after
+            #one must be written even when its value did not change.
+            if value == lastsv and j == lastsection:
+                continue
+            lastsv, lastsection = value, j
+
+            points.append([at(bt), 1, value, int(line[j].get("sign",4))])
+
+        points.sort(key=lambda p: (p[0], p[1]))
+
+        objects = []
+        early = 0
+        for n in note:
+            if n.get('type',0):
+                continue
+
+            #The old build tested the note against an absolute time computed with the
+            #wrong BPM section, which dropped valid notes in multi-BPM charts.
+            start = at(beat(n['beat']))
+            if start < 0:
+                early += 1
+                continue
+
+            end = at(beat(n['endbeat'])) if n.get('endbeat') is not None else None
+            if n.get('sound') == None:
+                tail = '0:'
+            else:  #Hitsound Note
+                tail = '{0}:{1}'.format(n.get('vol',100), n['sound'].replace('"',''))
+            objects.append((n["column"], start, end, tail))
+
+        if early:
+            print(f'[!] TimeWarning: {early} note(s) in {os.path.basename(i)} start before the audio does and were dropped.')
+
+        for rate in rates:
+            suffix = '' if rate == 1 else f' {ratetag(rate)}x'
+            target = f'{os.path.splitext(i)[0]}{suffix}.osu'
+            #osu! identifies a difficulty by its file name, so give it the name osu!
+            #expects rather than "<mc file name>.mc.osu".
+            osutmp.append((target, f'{sanitize(artist)} - {sanitize(title)} ({sanitize(creator)}) [{sanitize(version + suffix)}].osu'))
+
+            audio = os.path.basename(to_mp3(f'{os.path.dirname(i)}\\{sound}', rate)) if sound else ''
+            if sound:
+                soundtmp.append(to_mp3(f'{os.path.dirname(i)}\\{sound}', rate))
+
+            emit(target, rate, audio, points, objects, keys, background,
+                 title, titleorg, artist, artistorg, creator, version + suffix,
+                 int(preview/rate) if preview >= 0 else preview)
+
+        return 0
+
+    def emit(target, rate, audio, points, objects, keys, background,
+             title, titleorg, artist, artistorg, creator, version, preview):
+        col = lambda column, keys: int(512*(2*column+1)/(2*keys))
+
+        with open(target,mode='w',encoding='utf-8') as osu:
             osuformat = ['osu file format v14',
                          '',
                          '[General]',
-                         f'AudioFilename: {sound}',
+                         f'AudioFilename: {audio}',
                          'AudioLeadIn: 0',
                          f'PreviewTime: {preview}',
                          'Countdown: 0',
@@ -250,59 +420,22 @@ try:
                          '[TimingPoints]\n']
             osu.write('\n'.join(osuformat))
             #https://thrillfighter.tistory.com/310
-    
-            #osu! expects [TimingPoints] in chronological order. Writing every red line
-            #first and every green line afterwards leaves multi-BPM charts out of order,
-            #so collect both kinds and sort them (red before green on ties).
-            points = []
-            for x in range(len(bpm)):
-                points.append((bpmoffset[x], 0, f'{bpmoffset[x]},{60000/bpm[x]},{int(line[x].get("sign",4))},1,0,0,1,0'))
 
-            #Newer Malody releases renamed the scroll velocity key from "scroll" to "scale";
-            #reading only "scroll" made every modern SV chart die with a KeyError.
-            svkey = lambda n: n.get('scroll', n.get('scale', 1))
-            lastsv = None
-            lastsection = None
-            for n, bt in zip(sv, svbeat):
-                if at(bt) < bpmoffset[0]:
-                    continue
-                j = section(bt)
-
-                #osu!mania reads a green line as beatLength = -100/SV and only honours
-                #0.01x~10x, so clamp here instead of letting the client do it silently.
-                value = svkey(n)
-                value = min(max(abs(value), 0.01), 10) if value else 0.01
-
-                #A red line resets the scroll speed to 1.0x, so the first green line after
-                #one must be written even when its value did not change.
-                if value == lastsv and j == lastsection:
-                    continue
-                lastsv, lastsection = value, j
-
-                points.append((at(bt), 1, f'{at(bt)},{-100/value},{int(line[j].get("sign",4))},1,0,0,0,0'))
-
-            points.sort(key=lambda p: (p[0], p[1]))
-            for p in points:
-                osu.write(f'{p[2]}\n')
+            #Playing the chart `rate` times faster means every timestamp happens that much
+            #sooner, and every red line ticks that much quicker. Green lines are relative
+            #to the red line they sit under, so their SV value is left alone.
+            for time, kind, value, sign in points:
+                if kind:
+                    osu.write(f'{time/rate},{-100/value},{sign},1,0,0,0,0\n')
+                else:
+                    osu.write(f'{time/rate},{60000/(value*rate)},{sign},1,0,0,1,0\n')
 
             osu.write('\n\n[HitObjects]')
 
             seen = set()
-            early = 0
             dupes = 0
-            for n in note:
-                if n.get('type',0):
-                    continue
-
-                #The old build tested the note against an absolute time computed with the
-                #wrong BPM section, which dropped valid notes in multi-BPM charts.
-                start = at(beat(n['beat']))
-                if start < 0:
-                    early += 1
-                    continue
-
-                start = int(start)
-                column = n["column"]
+            for column, start, end, tail in objects:
+                start = int(start/rate)
                 if (start, column) in seen:
                     dupes += 1
                     continue
@@ -310,33 +443,27 @@ try:
 
                 osu.write(f'\n{col(column, keys)},192,{start}')
 
-                end = int(at(beat(n['endbeat']))) if n.get('endbeat') is not None else None
+                end = int(end/rate) if end is not None else None
                 if end is None or end <= start:  #Regular Note (or a zero length hold)
                     osu.write(',1,0,0:0:0:')
                 else:  #Long Note
                     osu.write(f',128,0,{end}:0:0:0:')
 
-                if n.get('sound') == None:
-                    osu.write('0:')
-                else:  #Hitsound Note
-                    osu.write('{0}:{1}'.format(n.get('vol',100),n['sound'].replace('"','')))
+                osu.write(tail)
 
-        if early:
-            print(f'[!] TimeWarning: {early} note(s) in {os.path.basename(i)} start before the audio does and were dropped.')
         if dupes:
-            print(f'[!] NoteWarning: {dupes} overlapping note(s) in {os.path.basename(i)} were merged.')
-        return 0
-    
+            print(f'[!] NoteWarning: {dupes} overlapping note(s) in {os.path.basename(target)} were merged.')
+
+
     def compress(compressname, name, bglist, soundlist):
         global lastfile
         osz = zipfile.ZipFile(f'{sanitize(compressname)}.osz','w')
 
         taken = set()
-        for i in name:
-            lastfile = f'{i} (Crashed while compressing)'
+        for path, entry in name:
+            lastfile = f'{path} (Crashed while compressing)'
             #Two difficulties can produce the same name, and a duplicate entry makes the
             #.osz unimportable, so disambiguate before writing.
-            entry = osuname.get(i, f'{os.path.basename(i)}.osu')
             if entry in taken:
                 stem, ext = os.path.splitext(entry)
                 n = 2
@@ -345,8 +472,8 @@ try:
                 entry = f'{stem} ({n}){ext}'
             taken.add(entry)
 
-            osz.write(f'{os.path.splitext(i)[0]}.osu', entry)
-            os.remove(f'{os.path.splitext(i)[0]}.osu')
+            osz.write(path, entry)
+            os.remove(path)
             print(f'[O] Compressed: {entry}')
         if not len(bglist)==0:
             for i in bglist:
@@ -381,7 +508,6 @@ try:
     zipname = []
     foldername = []
     oszname = []
-    osuname = {}
 
     mctmp = []
     print('(i) Checking file validity . . .\n')
@@ -422,15 +548,38 @@ try:
     mcartist = ""
     bglist = []
     soundlist = []
-    
+    osulist = []
+
+    #Rate difficulties. Asking once up front keeps the rest of the run unattended.
+    rates = [1.0]
+    print('\n(i) Rate difficulties: type the rates you want alongside the original,')
+    print('(i) e.g. "1.1 1.2 1.3". Press Enter for the original speed only.')
+    try:
+        for token in input('  > ').replace(',', ' ').split():
+            r = round(float(token.lower().rstrip('x')), 4)
+            if not 0.1 <= r <= 5:
+                print(f'[!] RateWarning: {r}x is out of the 0.1x~5x range. Skipping it.')
+            elif r not in rates:
+                rates.append(r)
+    except (ValueError, EOFError, KeyboardInterrupt):
+        print('[!] RateWarning: those rates could not be read. Using the original speed only.')
+        rates = [1.0]
+    rates.sort()
+    if len(rates) > 1:
+        print(f'(i) Rates: {", ".join(f"{ratetag(r)}x" for r in rates)}')
+        if not FFMPEG:
+            print('[!] RateWarning: ffmpeg was not found, so the audio cannot be sped up.')
+            print('[!] Put ffmpeg.exe next to this program, or the rate maps will play against the original audio.')
+
     print("\n\n(i) Converting . . .\n")
-    
+
     #Converting to .osu (dragged .mc files)
     if MCDragged:
         bgtmp = []
         soundtmp = []
+        osutmp = []
         for i in mcname[0][:]: #https://stackoverflow.com/questions/7210578
-            if not convert(i, bgtmp, soundtmp):
+            if not convert(i, bgtmp, soundtmp, osutmp):
                 print(f'[O] Converted: {os.path.basename(i)}')
                 MCValid = True
             else:
@@ -439,8 +588,9 @@ try:
         mcartist = artist
         bglist.append(bgtmp)
         soundlist.append(soundtmp)
-    
-    
+        osulist.append(osutmp)
+
+
     #Converting to .osu (dragged .mcz/.zip files)
     if ZIPDragged:
         for folder in zipname:
@@ -448,11 +598,12 @@ try:
             c=0
             bgtmp = []
             soundtmp = []
+            osutmp = []
             mctmp = []
             filelist = list(recursive_file_gen(folder))
             for files in filelist:
                 if os.path.splitext(files)[1].lower() == ".mc":
-                    if not convert(files, bgtmp, soundtmp):
+                    if not convert(files, bgtmp, soundtmp, osutmp):
                         print(f'[O] Converted: {os.path.basename(files)}')
                         c+=1
                         MCValid = True
@@ -461,8 +612,9 @@ try:
                 foldername.append(folder)
                 bglist.append(bgtmp)
                 soundlist.append(soundtmp)
+                osulist.append(osutmp)
                 mcname.append(mctmp)
-    
+
     if not MCValid:
         print("\n[X] FILEERROR: None of the files you've dragged are supported.")
         print("(i) Press any key to exit.")
@@ -475,16 +627,25 @@ try:
     print('\n\n\n(i) Compressing  . . .\n')
     #Compress to .osz (dragged .mc files as single mapset)
     if MCDragged:
-        compress(f'{mcartist} - {mctitle}', mcname[0], set(bglist[0]), set(soundlist[0]))
-    
+        compress(f'{mcartist} - {mctitle}', osulist[0], set(bglist[0]), set(soundlist[0]))
+
     if ZIPDragged:
         i = 1 if MCDragged else 0
         for folder in zipname:
             print(f'\n(i) Compressing {os.path.basename(folder)} . . .\n')
-            compress(f'{os.path.basename(folder)}', mcname[i], set(bglist[i]), set(soundlist[i]))
+            compress(f'{os.path.basename(folder)}', osulist[i], set(bglist[i]), set(soundlist[i]))
             i+=1
             rmtree(folder)
-    
+
+    #The transcoded audio only existed to be packed, so do not leave it behind next to
+    #the user's .mc files.
+    for f in tempfiles:
+        try:
+            if os.path.isfile(f):
+                os.remove(f)
+        except OSError:
+            pass
+
     print('\n(i) The following .osz files have been created! Run the files to add the maps to osu! automatically.\n')
     for i in oszname:
         print(f'* {i}')
