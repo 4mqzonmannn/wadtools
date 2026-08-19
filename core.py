@@ -7,6 +7,7 @@ in, so the two front-ends can never drift apart in behaviour.
 
 import os
 import sys
+import glob
 import json
 import re
 import bisect
@@ -20,8 +21,16 @@ DATE = 'August 20th, 2026'
 MODE_KEY = 0            #Malody's mode id for Key (the only one osu!mania can hold)
 SUBDIVISIONS = 48       #Malody's effect grid: 48 steps per beat
 
-#Rates the GUI offers as one-click choices.
-COMMON_RATES = [0.75, 0.8, 0.85, 0.9, 0.95, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.4, 1.5]
+#The range the rate picker offers. 1.0x is left out of it because the original speed is
+#always converted, so it is never something to choose.
+RATE_MIN = 0.5
+RATE_MAX = 2.0
+RATE_STEP = 0.05
+
+
+def selectable_rates():
+    steps = int(round((RATE_MAX - RATE_MIN) / RATE_STEP)) + 1
+    return [r for r in (round(RATE_MIN + n * RATE_STEP, 2) for n in range(steps)) if r != 1.0]
 
 
 def sanitize(name):
@@ -319,12 +328,15 @@ class Job:
         self.tempfiles = []
         self.warnedffmpeg = False
 
-    def audio_for(self, src, rate):
+    def audio_for(self, src, rate, keep=False):
         """Return the audio to pack for `rate`, transcoding to mp3 when needed.
 
         osu! is happiest with mp3 audio and a rate difficulty needs its own copy of the
         song anyway, so both jobs happen here. Results are cached because every
-        difficulty of a mapset points at the same file."""
+        difficulty of a mapset points at the same file.
+
+        `keep` marks the file as one the finished map plays from, so it survives cleanup
+        instead of being treated as scratch that only existed to be zipped."""
         if not src or not os.path.isfile(src):
             return src
 
@@ -369,7 +381,8 @@ class Job:
             self.audiocache[key] = src
             return src
 
-        self.tempfiles.append(out)
+        if not keep:
+            self.tempfiles.append(out)
         self.audiocache[key] = out
         self.log(f'[O] Audio: {os.path.basename(out)}')
         return out
@@ -444,6 +457,228 @@ def walk(folder):
     for root, _, files in os.walk(folder):
         for f in files:
             yield os.path.join(root, f)
+
+
+# --------------------------------------------------------------------------------
+# Rate difficulties for beatmaps that are already in osu!
+# --------------------------------------------------------------------------------
+
+def find_songs():
+    """Best guess at the osu! Songs folder, or '' if it cannot be found."""
+    bases = []
+    try:
+        import winreg
+        for root, key in ((winreg.HKEY_CLASSES_ROOT, r'osu\shell\open\command'),
+                          (winreg.HKEY_CURRENT_USER, r'Software\Classes\osu\shell\open\command')):
+            try:
+                with winreg.OpenKey(root, key) as handle:
+                    command = winreg.QueryValueEx(handle, '')[0]
+            except OSError:
+                continue
+            found = re.match(r'"([^"]+)"', command) or re.match(r'(\S+)', command)
+            if found:
+                bases.append(os.path.dirname(found.group(1)))
+    except ImportError:
+        pass
+    bases.append(os.path.join(os.environ.get('LOCALAPPDATA', ''), 'osu!'))
+    bases.append(r'C:\osu!')
+
+    for base in bases:
+        if not base or not os.path.isdir(base):
+            continue
+        #osu! can be told to keep its songs somewhere else entirely.
+        for cfg in glob.glob(os.path.join(base, 'osu!.*.cfg')):
+            try:
+                with open(cfg, encoding='utf-8', errors='ignore') as fp:
+                    for stored in fp:
+                        if stored.startswith('BeatmapDirectory'):
+                            where = stored.split('=', 1)[1].strip()
+                            if not os.path.isabs(where):
+                                where = os.path.join(base, where)
+                            if os.path.isdir(where):
+                                return where
+            except OSError:
+                pass
+        songs = os.path.join(base, 'Songs')
+        if os.path.isdir(songs):
+            return songs
+    return ''
+
+
+def read_osu(path):
+    """Split an .osu into (section name -> list of lines), keeping the order of both."""
+    sections = []
+    current = None
+    with open(path, encoding='utf-8-sig', errors='replace') as fp:
+        for raw in fp:
+            stored = raw.rstrip('\n').rstrip('\r')
+            if stored.startswith('[') and stored.endswith(']'):
+                current = (stored[1:-1], [])
+                sections.append(current)
+            elif current is None:
+                sections.append((None, [stored]))  #the format header
+            else:
+                current[1].append(stored)
+    return sections
+
+
+def osu_field(sections, section, key, default=''):
+    for name, lines in sections:
+        if name != section:
+            continue
+        for stored in lines:
+            if stored.lower().startswith(key.lower() + ':'):
+                return stored.split(':', 1)[1].strip()
+    return default
+
+
+def osu_summary(path):
+    """Artist, title and difficulty name of an .osu, for showing in a list."""
+    try:
+        sections = read_osu(path)
+    except OSError:
+        return os.path.basename(path), ''
+    return (osu_field(sections, 'Metadata', 'Version') or os.path.basename(path),
+            osu_field(sections, 'General', 'AudioFilename'))
+
+
+def _scaled(text, rate, integer=True):
+    try:
+        value = float(text)
+    except ValueError:
+        return text
+    value /= rate
+    return str(int(round(value))) if integer else f'{value:g}'
+
+
+def rate_osu(path, rate, job, log=lambda m: None):
+    """Write a `rate` times faster copy of an existing .osu beside it.
+
+    Only time is rescaled: hit objects keep their positions, sliders keep their
+    lengths, and inherited (green) timing points keep their SV, which is relative to
+    the red line above them."""
+    sections = read_osu(path)
+    suffix = f' {ratetag(rate)}x'
+
+    folder = os.path.dirname(path)
+    audio = osu_field(sections, 'General', 'AudioFilename')
+    newaudio = audio
+    if audio:
+        #The sped-up audio has to stay in the Songs folder for the map to play.
+        made = job.audio_for(os.path.join(folder, audio), rate, keep=True)
+        newaudio = os.path.basename(made)
+
+    version = osu_field(sections, 'Metadata', 'Version')
+    artist = osu_field(sections, 'Metadata', 'Artist')
+    title = osu_field(sections, 'Metadata', 'Title')
+    creator = osu_field(sections, 'Metadata', 'Creator')
+
+    storyboard = False
+    out = []
+    for name, lines in sections:
+        if name is not None:
+            out.append(f'[{name}]')
+
+        for stored in lines:
+            if name == 'General':
+                if stored.lower().startswith('audiofilename:'):
+                    stored = f'AudioFilename: {newaudio}'
+                elif stored.lower().startswith(('previewtime:', 'audioleadin:')):
+                    key, value = stored.split(':', 1)
+                    stored = f'{key}:{_scaled(value.strip(), rate)}'
+
+            elif name == 'Metadata':
+                if stored.lower().startswith('version:'):
+                    stored = f'Version:{version}{suffix}'
+                elif stored.lower().startswith('beatmapid:'):
+                    #This is no longer the submitted map, so do not claim its id.
+                    stored = 'BeatmapID:0'
+
+            elif name == 'Events':
+                parts = stored.split(',')
+                if parts[0] in ('2', 'Break') and len(parts) >= 3:
+                    parts[1] = _scaled(parts[1], rate)
+                    parts[2] = _scaled(parts[2], rate)
+                    stored = ','.join(parts)
+                elif parts[0] in ('1', 'Video') and len(parts) >= 2:
+                    parts[1] = _scaled(parts[1], rate)
+                    stored = ','.join(parts)
+                elif parts[0] in ('Sprite', 'Animation', 'Sample') or stored[:1] in (' ', '_'):
+                    storyboard = True
+
+            elif name == 'TimingPoints' and ',' in stored:
+                parts = stored.split(',')
+                parts[0] = _scaled(parts[0], rate, integer=False)
+                uninherited = parts[6].strip() != '0' if len(parts) > 6 else _positive(parts[1])
+                if uninherited:
+                    #Red line: beatLength is ms per beat, so the beat gets shorter.
+                    parts[1] = _scaled(parts[1], rate, integer=False)
+                stored = ','.join(parts)
+
+            elif name == 'HitObjects' and ',' in stored:
+                parts = stored.split(',')
+                parts[2] = _scaled(parts[2], rate)
+                kind = int(parts[3]) if parts[3].lstrip('-').isdigit() else 0
+                if kind & 8 and len(parts) > 5:        #Spinner
+                    parts[5] = _scaled(parts[5], rate)
+                elif kind & 128 and len(parts) > 5:    #Mania hold
+                    end, _, sample = parts[5].partition(':')
+                    parts[5] = _scaled(end, rate) + (':' + sample if sample else '')
+                stored = ','.join(parts)
+
+            out.append(stored)
+
+    if storyboard:
+        log(f'[!] {os.path.basename(path)} has a storyboard, which is left at its original '
+            f'timing and will drift out of sync.')
+
+    target = os.path.join(folder, f'{sanitize(artist)} - {sanitize(title)} '
+                                  f'({sanitize(creator)}) [{sanitize(version + suffix)}].osu')
+    with open(target, 'w', encoding='utf-8') as fp:
+        fp.write('\n'.join(out))
+        fp.write('\n')
+    return target
+
+
+def _positive(text):
+    try:
+        return float(text) > 0
+    except ValueError:
+        return True
+
+
+def run_rates(paths, opts, log=print, progress=None, cancelled=lambda: False):
+    """Add rate difficulties to beatmaps that are already in the Songs folder."""
+    rates = [r for r in opts.rates if r != 1.0]
+    if not rates:
+        log('[X] Pick at least one rate. The original speed is already in your Songs folder.')
+        return []
+
+    job = Job(opts, log)
+    created = []
+    total = len(paths) * len(rates) or 1
+    done = 0
+
+    for path in paths:
+        for rate in rates:
+            if cancelled():
+                log('[X] Cancelled.')
+                return created
+            try:
+                made = rate_osu(path, rate, job, log)
+            except Exception as e:
+                log(f'[!] {os.path.basename(path)} at {ratetag(rate)}x failed ({e}). Skipping...')
+            else:
+                created.append(made)
+                log(f'[O] Created: {os.path.basename(made)}')
+            done += 1
+            if progress:
+                progress(done, total)
+
+    #Nothing here is scratch: every file created has to stay for osu! to play it.
+    job.tempfiles = []
+    log('\n(i) Press F5 in osu! song select to make the new difficulties show up.')
+    return created
 
 
 def run(inputs, opts, outdir=None, log=print, progress=None, cancelled=lambda: False):

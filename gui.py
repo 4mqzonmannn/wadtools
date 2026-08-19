@@ -6,6 +6,7 @@ between runs, so a repeat conversion is just "add files, press Convert"."""
 
 import os
 import sys
+import glob
 import json
 import queue
 import threading
@@ -37,6 +38,121 @@ def save_settings(data):
         pass  #A read-only folder is no reason to lose the conversion.
 
 
+class RateStrip(ttk.Frame):
+    """A strip of every selectable rate, laid out in order and painted by dragging.
+
+    Rates come in ranges far more often than one at a time ("everything from 1.1 to
+    1.3"), so a press sets the mode and the drag paints every cell it passes over.
+    Slower and faster than the original are coloured apart so the 1.0x line is visible
+    at a glance."""
+
+    COLS = 10
+    CELL_W = 62
+    CELL_H = 30
+    GAP = 3
+
+    IDLE_SLOW = '#f2ece4'
+    IDLE_FAST = '#e8edf5'
+    PICKED_SLOW = '#c8791f'
+    PICKED_FAST = '#2f6fd0'
+    EDGE = '#c9c9c9'
+
+    def __init__(self, master, on_change=None):
+        super().__init__(master)
+        self.rates = core.selectable_rates()
+        self.selected = set()
+        self.on_change = on_change or (lambda: None)
+        self.cells = {}
+        self._anchor = None
+        self._mode = True
+        self._before = set()
+
+        rows = -(-len(self.rates) // self.COLS)
+        try:
+            bg = ttk.Style().lookup('TFrame', 'background') or '#f0f0f0'
+        except tk.TclError:
+            bg = '#f0f0f0'
+
+        self.canvas = tk.Canvas(self,
+                                width=self.COLS * (self.CELL_W + self.GAP) + self.GAP,
+                                height=rows * (self.CELL_H + self.GAP) + self.GAP,
+                                highlightthickness=0, background=bg)
+        self.canvas.grid(row=0, column=0, sticky='w')
+
+        for n, rate in enumerate(self.rates):
+            col, row = n % self.COLS, n // self.COLS
+            x = self.GAP + col * (self.CELL_W + self.GAP)
+            y = self.GAP + row * (self.CELL_H + self.GAP)
+            rect = self.canvas.create_rectangle(x, y, x + self.CELL_W, y + self.CELL_H,
+                                                outline=self.EDGE, width=1)
+            text = self.canvas.create_text(x + self.CELL_W / 2, y + self.CELL_H / 2,
+                                           text=f'{rate:.2f}', font=('Segoe UI', 9))
+            self.cells[rate] = (rect, text)
+
+        self.canvas.bind('<Button-1>', self._press)
+        self.canvas.bind('<B1-Motion>', self._drag)
+        self.canvas.bind('<ButtonRelease-1>', self._release)
+        self.paint()
+
+    def _index_at(self, event):
+        col = int((self.canvas.canvasx(event.x) - self.GAP) // (self.CELL_W + self.GAP))
+        row = int((self.canvas.canvasy(event.y) - self.GAP) // (self.CELL_H + self.GAP))
+        if not 0 <= col < self.COLS or row < 0:
+            return None
+        n = row * self.COLS + col
+        return n if 0 <= n < len(self.rates) else None
+
+    def _press(self, event):
+        n = self._index_at(event)
+        if n is None:
+            return
+        #Pressing an unselected cell paints, pressing a selected one erases, and the
+        #drag carries that decision across the whole range it covers.
+        self._mode = self.rates[n] not in self.selected
+        self._anchor = n
+        self._before = set(self.selected)
+        self._sweep(n)
+
+    def _drag(self, event):
+        n = self._index_at(event)
+        if n is not None and self._anchor is not None:
+            self._sweep(n)
+
+    def _release(self, _):
+        self._anchor = None
+
+    def _sweep(self, n):
+        #Cells outside the swept range keep whatever state they had before the press.
+        self.selected = set(self._before)
+        lo, hi = sorted((self._anchor, n))
+        for rate in self.rates[lo:hi + 1]:
+            if self._mode:
+                self.selected.add(rate)
+            else:
+                self.selected.discard(rate)
+        self.paint()
+        self.on_change()
+
+    def paint(self):
+        for rate, (rect, text) in self.cells.items():
+            picked = rate in self.selected
+            slow = rate < 1.0
+            if picked:
+                fill = self.PICKED_SLOW if slow else self.PICKED_FAST
+            else:
+                fill = self.IDLE_SLOW if slow else self.IDLE_FAST
+            self.canvas.itemconfigure(rect, fill=fill)
+            self.canvas.itemconfigure(text, fill='#ffffff' if picked else '#444444')
+
+    def get(self):
+        return sorted(self.selected)
+
+    def set(self, rates):
+        self.selected = {r for r in rates if r in self.cells}
+        self.paint()
+        self.on_change()
+
+
 class App(ttk.Frame):
     def __init__(self, master, files=()):
         super().__init__(master, padding=10)
@@ -50,7 +166,7 @@ class App(ttk.Frame):
         self.worker = None
         self.stop = threading.Event()
 
-        self._build_files()
+        self._build_sources()
         self._build_rates()
         self._build_options()
         self._build_run()
@@ -68,12 +184,18 @@ class App(ttk.Frame):
 
     # ------------------------------------------------------------------ layout
 
+    def _build_sources(self):
+        self.tabs = ttk.Notebook(self)
+        self.tabs.grid(row=0, column=0, sticky='nsew', pady=(0, 8))
+        self.rowconfigure(0, weight=1)
+        self._build_files()
+        self._build_songs()
+
     def _build_files(self):
-        box = ttk.LabelFrame(self, text='Files', padding=8)
-        box.grid(row=0, column=0, sticky='nsew', pady=(0, 8))
+        box = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(box, text='  Convert Malody charts  ')
         box.columnconfigure(0, weight=1)
         box.rowconfigure(0, weight=1)
-        self.rowconfigure(0, weight=1)
 
         self.files = tk.Listbox(box, height=6, selectmode='extended', activestyle='none')
         self.files.grid(row=0, column=0, sticky='nsew')
@@ -91,38 +213,138 @@ class App(ttk.Frame):
         ttk.Label(box, text='.mc, .mcz and .zip. You can also drop files onto the program icon.',
                   foreground='#666').grid(row=1, column=0, columnspan=3, sticky='w', pady=(6, 0))
 
+    def _build_songs(self):
+        box = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(box, text='  Rate an existing beatmap  ')
+        box.columnconfigure(0, weight=2)
+        box.columnconfigure(1, weight=3)
+        box.rowconfigure(2, weight=1)
+
+        top = ttk.Frame(box)
+        top.grid(row=0, column=0, columnspan=2, sticky='ew')
+        top.columnconfigure(1, weight=1)
+        ttk.Label(top, text='Songs:').grid(row=0, column=0)
+        self.songsdir = ttk.Entry(top)
+        self.songsdir.grid(row=0, column=1, sticky='ew', padx=(6, 6))
+        self.songsdir.insert(0, self.saved.get('songsdir') or core.find_songs())
+        ttk.Button(top, text='Browse…', command=self.pick_songs).grid(row=0, column=2)
+        ttk.Button(top, text='Reload', command=self.load_mapsets).grid(row=0, column=3, padx=(4, 0))
+
+        find = ttk.Frame(box)
+        find.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(6, 4))
+        find.columnconfigure(1, weight=1)
+        ttk.Label(find, text='Find:').grid(row=0, column=0)
+        self.filter = ttk.Entry(find)
+        self.filter.grid(row=0, column=1, sticky='ew', padx=(6, 0))
+        self.filter.bind('<KeyRelease>', lambda _: self.show_mapsets())
+
+        left = ttk.Frame(box)
+        left.grid(row=2, column=0, sticky='nsew', padx=(0, 6))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(0, weight=1)
+        self.mapsets = tk.Listbox(left, height=7, activestyle='none', exportselection=False)
+        self.mapsets.grid(row=0, column=0, sticky='nsew')
+        bar = ttk.Scrollbar(left, orient='vertical', command=self.mapsets.yview)
+        bar.grid(row=0, column=1, sticky='ns')
+        self.mapsets.configure(yscrollcommand=bar.set)
+        self.mapsets.bind('<<ListboxSelect>>', lambda _: self.show_difficulties())
+
+        right = ttk.Frame(box)
+        right.grid(row=2, column=1, sticky='nsew')
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(0, weight=1)
+        self.diffs = tk.Listbox(right, height=7, selectmode='extended',
+                                activestyle='none', exportselection=False)
+        self.diffs.grid(row=0, column=0, sticky='nsew')
+        bar = ttk.Scrollbar(right, orient='vertical', command=self.diffs.yview)
+        bar.grid(row=0, column=1, sticky='ns')
+        self.diffs.configure(yscrollcommand=bar.set)
+
+        ttk.Label(box, text='Pick a mapset, then the difficulties to rate. The new difficulties '
+                            'are written straight into the Songs folder.',
+                  foreground='#666').grid(row=3, column=0, columnspan=2, sticky='w', pady=(6, 0))
+
+        self.allmapsets = []
+        self.diffpaths = []
+        self.load_mapsets()
+
+    # ------------------------------------------------------------------- songs
+
+    def pick_songs(self):
+        folder = filedialog.askdirectory(title='Where is your osu! Songs folder?')
+        if folder:
+            self.songsdir.delete(0, 'end')
+            self.songsdir.insert(0, folder)
+            self.load_mapsets()
+
+    def load_mapsets(self):
+        folder = self.songsdir.get().strip()
+        self.allmapsets = []
+        if os.path.isdir(folder):
+            try:
+                self.allmapsets = sorted((e.name for e in os.scandir(folder) if e.is_dir()),
+                                         key=str.lower)
+            except OSError as e:
+                self.log(f'[!] Could not read the Songs folder ({e}).')
+        elif folder:
+            self.log(f'[!] {folder} is not a folder.')
+        self.show_mapsets()
+
+    def show_mapsets(self):
+        needle = self.filter.get().strip().lower()
+        self.shown = [m for m in self.allmapsets if needle in m.lower()] if needle else self.allmapsets
+        self.mapsets.delete(0, 'end')
+        for name in self.shown[:2000]:
+            self.mapsets.insert('end', name)
+        self.diffs.delete(0, 'end')
+        self.diffpaths = []
+
+    def show_difficulties(self):
+        picked = self.mapsets.curselection()
+        self.diffs.delete(0, 'end')
+        self.diffpaths = []
+        if not picked:
+            return
+        folder = os.path.join(self.songsdir.get().strip(), self.shown[picked[0]])
+        for path in sorted(glob.glob(os.path.join(folder, '*.osu')), key=str.lower):
+            version, _ = core.osu_summary(path)
+            self.diffs.insert('end', version)
+            self.diffpaths.append(path)
+
     def _build_rates(self):
         box = ttk.LabelFrame(self, text='Rate difficulties', padding=8)
         box.grid(row=1, column=0, sticky='ew', pady=(0, 8))
         box.columnconfigure(0, weight=1)
 
-        chosen = set(self.saved.get('rates', []))
-        grid = ttk.Frame(box)
-        grid.grid(row=0, column=0, sticky='w')
-        self.rate_vars = {}
-        for n, rate in enumerate(core.COMMON_RATES):
-            var = tk.BooleanVar(value=rate in chosen)
-            var.trace_add('write', lambda *_: self.refresh_rates())
-            ttk.Checkbutton(grid, text=f'{core.ratetag(rate)}x', variable=var).grid(
-                row=n // 7, column=n % 7, sticky='w', padx=(0, 10))
-            self.rate_vars[rate] = var
+        ttk.Label(box, text='Drag across the rates you want. 1.00x is always converted, '
+                            'so it is not in the list.',
+                  foreground='#666').grid(row=0, column=0, sticky='w', pady=(0, 6))
+
+        self.strip = RateStrip(box, on_change=self.refresh_rates)
+        self.strip.grid(row=1, column=0, sticky='w')
+        self.strip.selected = {r for r in self.saved.get('rates', []) if r in self.strip.cells}
+        self.strip.paint()
 
         row = ttk.Frame(box)
-        row.grid(row=1, column=0, sticky='w', pady=(8, 0))
-        ttk.Label(row, text='Custom:').grid(row=0, column=0)
-        self.custom = ttk.Entry(row, width=10)
-        self.custom.grid(row=0, column=1, padx=(4, 4))
+        row.grid(row=2, column=0, sticky='w', pady=(8, 0))
+        ttk.Button(row, text='None', width=7, command=lambda: self.strip.set([])).grid(row=0, column=0)
+        ttk.Button(row, text='1.05–1.30', width=11,
+                   command=lambda: self.strip.set(self.span(1.05, 1.30))).grid(row=0, column=1, padx=4)
+        ttk.Button(row, text='0.70–0.95', width=11,
+                   command=lambda: self.strip.set(self.span(0.70, 0.95))).grid(row=0, column=2)
+        ttk.Label(row, text='Also:').grid(row=0, column=3, padx=(16, 4))
+        self.custom = ttk.Entry(row, width=12)
+        self.custom.grid(row=0, column=4)
         self.custom.insert(0, ', '.join(core.ratetag(r) for r in self.saved.get('custom', [])))
         self.custom.bind('<KeyRelease>', lambda _: self.refresh_rates())
-        ttk.Label(row, text='(e.g. 1.35, 1.45)', foreground='#666').grid(row=0, column=2, padx=(0, 16))
-        ttk.Button(row, text='None', width=6, command=self.clear_rates).grid(row=0, column=3)
-        ttk.Button(row, text='1.1–1.3', width=8,
-                   command=lambda: self.preset([1.1, 1.2, 1.3])).grid(row=0, column=4, padx=4)
-        ttk.Button(row, text='Slower', width=8,
-                   command=lambda: self.preset([0.85, 0.9, 0.95])).grid(row=0, column=5)
+        ttk.Label(row, text='rates outside 0.5–2.0, e.g. 2.5', foreground='#666').grid(row=0, column=5, padx=(6, 0))
 
-        self.summary = ttk.Label(box, text='', foreground='#0a6')
-        self.summary.grid(row=2, column=0, sticky='w', pady=(8, 0))
+        self.summary = ttk.Label(box, text='', foreground='#0a6', wraplength=660, justify='left')
+        self.summary.grid(row=3, column=0, sticky='w', pady=(8, 0))
+
+    @staticmethod
+    def span(low, high):
+        return [r for r in core.selectable_rates() if low - 1e-9 <= r <= high + 1e-9]
 
     def _build_options(self):
         box = ttk.LabelFrame(self, text='Options', padding=8)
@@ -212,23 +434,12 @@ class App(ttk.Frame):
         return found
 
     def chosen_rates(self):
-        return sorted({r for r, v in self.rate_vars.items() if v.get()} | set(self.custom_rates()))
+        return sorted(set(self.strip.get()) | set(self.custom_rates()))
 
     def refresh_rates(self, *_):
         rates = core.Options(rates=self.chosen_rates()).rates
-        self.summary.configure(text='Difficulties: ' + ', '.join(f'{core.ratetag(r)}x' for r in rates))
-
-    def clear_rates(self):
-        for var in self.rate_vars.values():
-            var.set(False)
-        self.custom.delete(0, 'end')
-        self.refresh_rates()
-
-    def preset(self, rates):
-        for rate, var in self.rate_vars.items():
-            var.set(rate in rates)
-        self.custom.delete(0, 'end')
-        self.refresh_rates()
+        self.summary.configure(text=f'{len(rates)} difficulties: '
+                                    + ', '.join(f'{core.ratetag(r)}x' for r in rates))
 
     # --------------------------------------------------------------------- run
 
@@ -265,10 +476,24 @@ class App(ttk.Frame):
             self.button.configure(text='Stopping…', state='disabled')
             return
 
-        inputs = list(self.files.get(0, 'end'))
-        if not inputs:
-            messagebox.showinfo('Nothing to convert', 'Add some .mc, .mcz or .zip files first.')
-            return
+        ratemode = self.tabs.index('current') == 1
+        if ratemode:
+            inputs = [self.diffpaths[n] for n in self.diffs.curselection()]
+            if not inputs:
+                messagebox.showinfo('Nothing to rate',
+                                    'Pick a mapset and then the difficulties you want rate '
+                                    'versions of.')
+                return
+            if not self.chosen_rates():
+                messagebox.showinfo('No rates', 'Pick at least one rate.\n\nThe original speed '
+                                                'is already in your Songs folder, so there is '
+                                                'nothing to make without one.')
+                return
+        else:
+            inputs = list(self.files.get(0, 'end'))
+            if not inputs:
+                messagebox.showinfo('Nothing to convert', 'Add some .mc, .mcz or .zip files first.')
+                return
 
         opts = core.Options(rates=self.chosen_rates(),
                             keeppitch=self.keeppitch.get(),
@@ -276,12 +501,13 @@ class App(ttk.Frame):
                             compress=self.compress.get())
         outdir = self.outdir.get().strip() or None
 
-        save_settings({'rates': [r for r, v in self.rate_vars.items() if v.get()],
+        save_settings({'rates': self.strip.get(),
                        'custom': self.custom_rates(),
                        'keeppitch': self.keeppitch.get(),
                        'tomp3': self.tomp3.get(),
                        'compress': self.compress.get(),
-                       'outdir': self.outdir.get().strip()})
+                       'outdir': self.outdir.get().strip(),
+                       'songsdir': self.songsdir.get().strip()})
 
         self.output.configure(state='normal')
         self.output.delete('1.0', 'end')
@@ -295,11 +521,14 @@ class App(ttk.Frame):
                      'unsped audio.')
 
         def work():
+            report = lambda d, t: self.messages.put(('progress', (d, t)))
             try:
-                created = core.run(inputs, opts, outdir,
-                                   log=self.log,
-                                   progress=lambda d, t: self.messages.put(('progress', (d, t))),
-                                   cancelled=self.stop.is_set)
+                if ratemode:
+                    created = core.run_rates(inputs, opts, log=self.log,
+                                             progress=report, cancelled=self.stop.is_set)
+                else:
+                    created = core.run(inputs, opts, outdir, log=self.log,
+                                       progress=report, cancelled=self.stop.is_set)
             except Exception:
                 self.log('[X] FATAL ERROR')
                 for chunk in traceback.format_exc().splitlines():
@@ -329,7 +558,7 @@ class App(ttk.Frame):
 def main():
     root = tk.Tk()
     root.title(f'Malody to osu!mania Converter v{core.VERSION}')
-    root.minsize(720, 620)
+    root.minsize(760, 720)
     try:
         #A onefile build unpacks its data to _MEIPASS, not to the folder holding the .exe.
         here = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))

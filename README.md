@@ -10,16 +10,32 @@ program, so this fork keeps it working and adds rate difficulties.
 
 ## How to Use
 
-`convert.exe` opens a window. Either **drop .mc / .mcz / .zip files onto the program
-icon**, or start it and use **Add files…**.
+`convert.exe` opens a window with two tabs.
 
-1. **Tick the rates you want.** Every ticked rate becomes its own difficulty in the same
-   mapset, next to the original. Anything the buttons do not cover goes in the **Custom**
-   box (`1.35, 1.45`).
-2. Press **Convert**.
+### Convert Malody charts
 
-Your rates and options are saved to `settings.json` next to the program, so converting
-the next chart at the same rates is just "add files, press Convert".
+Either **drop .mc / .mcz / .zip files onto the program icon**, or use **Add files…**.
+Pick your rates, press **Convert**, and run the .osz files that come out.
+
+### Rate an existing beatmap
+
+Point it at your **osu! Songs folder** (it finds it by itself), pick a mapset and the
+difficulties you want, then press **Convert**. The rate difficulties are written
+straight into the Songs folder next to the original, each with its own sped-up audio.
+Press F5 in song select to see them.
+
+Nothing already in the folder is touched or replaced, and the original difficulty stays
+exactly as it was.
+
+### Rates
+
+Rates run from **0.5x to 2.0x in 0.05 steps**. **Drag across the strip** to take a whole
+range at once; press a selected cell and drag to clear a range. Slower and faster than
+the original are coloured apart, and 1.00x is not in the strip at all because the
+original speed is always there already.
+
+Your rates and options are saved to `settings.json` next to the program, so the next
+conversion at the same rates is just "add files, press Convert".
 
 ### Console version
 
@@ -51,6 +67,12 @@ This might cause some unexpected and possibly disappointing consequences, such a
 * Rate difficulties only rescale time. HP and OD are left at the values the original chart converted to.
 
 ## Changelog
+
+### **vFinal-fork3**
+
+* **Rate difficulties for beatmaps that are already in osu!**, chosen from your Songs folder, with no Malody chart involved. Only time is rescaled: hit objects keep their positions, sliders keep their lengths, and green lines keep their SV
+  * A storyboard is left at its original timing and is reported when one is found
+* **The rate picker is a strip covering 0.5x to 2.0x in 0.05 steps** that you drag across to take a whole range at once, instead of a handful of checkboxes
 
 ### **vFinal-fork2**
 
