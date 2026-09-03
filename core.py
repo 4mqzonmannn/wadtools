@@ -17,7 +17,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from shutil import rmtree, which
 
-VERSION = 'Final-fork5'
+VERSION = 'Final-fork6'
 DATE = 'September 3rd, 2026'
 
 MODE_KEY = 0            #Malody's mode id for Key (the only one osu!mania can hold)
@@ -114,6 +114,32 @@ ENCODERS = {
     '.wav': ['-c:a', 'pcm_s16le'],
     '.m4a': ['-c:a', 'aac', '-b:a', '256k'],
 }
+
+
+#Only needed for reading osu!'s current selection, which is Windows only anyway.
+try:
+    import ctypes
+    import ctypes.wintypes as wintypes
+    import struct
+
+    class _MEMORY_BASIC_INFORMATION(ctypes.Structure):
+        _fields_ = [('BaseAddress', ctypes.c_void_p),
+                    ('AllocationBase', ctypes.c_void_p),
+                    ('AllocationProtect', wintypes.DWORD),
+                    ('RegionSize', ctypes.c_size_t),
+                    ('State', wintypes.DWORD),
+                    ('Protect', wintypes.DWORD),
+                    ('Type', wintypes.DWORD)]
+
+    _KERNEL32 = None
+
+    def _k32():
+        global _KERNEL32
+        if _KERNEL32 is None:
+            _KERNEL32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        return _KERNEL32
+except Exception:
+    ctypes = struct = None
 
 
 class Skipped(Exception):
@@ -578,6 +604,156 @@ def find_songs():
         if os.path.isdir(songs):
             return songs
     return ''
+
+
+class OsuMemory:
+    """Reads which beatmap osu! stable currently has selected.
+
+    osu! does not put the selected difficulty anywhere on disk or in its window title,
+    so the only way to follow along is the one every osu! companion tool uses: find the
+    beatmap pointer in the running process and read it. This only ever reads - nothing
+    is written to osu! and nothing about gameplay is touched.
+
+    The signature scan takes a moment, so its address is kept and only looked for again
+    when it stops making sense (osu! restarted, or was updated)."""
+
+    #The bytes just past osu!'s current-beatmap pointer, as used by the osu! memory
+    #readers this borrows from. The pointer itself sits 0xC bytes before them.
+    SIGNATURE = b'\xF8\x01\x74\x04\x83\x65'
+    OFFSETS = {'artist': 0x18, 'title': 0x24, 'audio': 0x64, 'md5': 0x6C,
+               'folder': 0x78, 'creator': 0x7C, 'file': 0x90, 'difficulty': 0xAC}
+
+    PROCESS_QUERY_INFORMATION = 0x0400
+    PROCESS_VM_READ = 0x0010
+    MEM_COMMIT = 0x1000
+    PAGE_GUARD = 0x100
+    READABLE = (0x02, 0x04, 0x20, 0x40)
+
+    def __init__(self):
+        self.handle = None
+        self.pid = None
+        self.sig = None
+
+    # -- process plumbing --------------------------------------------------
+
+    @staticmethod
+    def _pid():
+        try:
+            out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq osu!.exe', '/FO', 'CSV', '/NH'],
+                                 capture_output=True, text=True, creationflags=NOWINDOW).stdout
+        except OSError:
+            return None
+        for stored in out.splitlines():
+            parts = [p.strip('"') for p in stored.split('","')]
+            if len(parts) > 1 and parts[0].lower() == 'osu!.exe':
+                try:
+                    return int(parts[1])
+                except ValueError:
+                    return None
+        return None
+
+    def _alive(self):
+        """Is the handle we already hold still a running osu!?
+
+        Cheap enough to call on every poll, unlike asking the system for the pid again."""
+        if not self.handle:
+            return False
+        code = wintypes.DWORD()
+        if not _k32().GetExitCodeProcess(self.handle, ctypes.byref(code)):
+            return False
+        return code.value == 259  #STILL_ACTIVE
+
+    def _attach(self):
+        #Looking the pid up means spawning tasklist, which is far too slow to do on
+        #every poll, so only go looking when there is no live handle already.
+        if self._alive():
+            return True
+        pid = self._pid()
+        if pid is None:
+            self._detach()
+            return False
+        self._detach()
+        handle = _k32().OpenProcess(self.PROCESS_QUERY_INFORMATION | self.PROCESS_VM_READ, False, pid)
+        if not handle:
+            return False
+        self.pid, self.handle, self.sig = pid, handle, None
+        return True
+
+    def _detach(self):
+        if self.handle:
+            _k32().CloseHandle(self.handle)
+        self.handle = self.pid = self.sig = None
+
+    def _read(self, addr, size):
+        if not self.handle or not addr:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        got = ctypes.c_size_t()
+        ok = _k32().ReadProcessMemory(self.handle, ctypes.c_void_p(addr), buf,
+                                      size, ctypes.byref(got))
+        return buf.raw[:got.value] if ok else None
+
+    def _int32(self, addr):
+        data = self._read(addr, 4)
+        return struct.unpack('<i', data)[0] if data and len(data) == 4 else None
+
+    def _string(self, addr):
+        """A .NET string: type pointer, then the length, then UTF-16 characters."""
+        head = self._read(addr, 8)
+        if not head or len(head) < 8:
+            return None
+        length = struct.unpack('<i', head[4:8])[0]
+        if not 0 <= length <= 4096:
+            return None
+        data = self._read(addr + 8, length * 2)
+        return data.decode('utf-16-le', 'replace') if data is not None else None
+
+    def _scan(self):
+        info = _MEMORY_BASIC_INFORMATION()
+        addr = 0
+        while addr < 0x7FFFFFFF:
+            if not _k32().VirtualQueryEx(self.handle, ctypes.c_void_p(addr),
+                                         ctypes.byref(info), ctypes.sizeof(info)):
+                break
+            size = info.RegionSize
+            if (info.State == self.MEM_COMMIT and info.Protect in self.READABLE
+                    and not info.Protect & self.PAGE_GUARD and size <= 64 * 1024 * 1024):
+                chunk = self._read(info.BaseAddress or 0, size)
+                found = chunk.find(self.SIGNATURE) if chunk else -1
+                if found >= 0:
+                    return (info.BaseAddress or 0) + found
+            addr += size or 0x1000
+        return None
+
+    # -- the part anyone outside calls -------------------------------------
+
+    def selection(self):
+        """What osu! has selected right now, or None if it cannot be read."""
+        if ctypes is None or not self._attach():
+            return None
+        if self.sig is None:
+            self.sig = self._scan()
+            if self.sig is None:
+                return None
+
+        beatmap = self._int32(self._int32(self.sig - 0xC) or 0)
+        found = {}
+        if beatmap:
+            found = {name: self._string(self._int32(beatmap + off) or 0)
+                     for name, off in self.OFFSETS.items()}
+
+        if not found.get('file'):
+            #osu! restarted or moved: the cached address is stale, so look again once.
+            self.sig = self._scan()
+            if self.sig is None:
+                return None
+            beatmap = self._int32(self._int32(self.sig - 0xC) or 0)
+            if not beatmap:
+                return None
+            found = {name: self._string(self._int32(beatmap + off) or 0)
+                     for name, off in self.OFFSETS.items()}
+
+        return found if found.get('file') else None
 
 
 def read_osu(path):

@@ -24,6 +24,10 @@ difficulties you want, then press **Convert**. The rate difficulties are written
 straight into the Songs folder next to the original, each with its own sped-up audio.
 Press F5 in song select to see them.
 
+**Use osu!'s selection** picks whatever difficulty osu! is sitting on right now, and
+**Follow osu!** keeps the list in step as you move around song select. This reads the
+running osu! process, so osu! has to be open; nothing is written to it.
+
 Nothing already in the folder is touched or replaced, and the original difficulty stays
 exactly as it was.
 
@@ -70,6 +74,10 @@ This might cause some unexpected and possibly disappointing consequences, such a
 * Rate difficulties only rescale time. HP and OD are left at the values the original chart converted to.
 
 ## Changelog
+
+### **vFinal-fork6**
+
+* **The difficulty osu! has selected can be picked up directly**, the way osu-trainer does it. One button grabs it, or leave *Follow osu!* on and the list keeps up as you move through song select. It reads osu!'s memory - read only, nothing is written and nothing about gameplay is touched
 
 ### **vFinal-fork5**
 

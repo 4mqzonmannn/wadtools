@@ -317,13 +317,93 @@ class App(ttk.Frame):
         bar.grid(row=0, column=1, sticky='ns')
         self.diffs.configure(yscrollcommand=bar.set)
 
+        live = ttk.Frame(box)
+        live.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+        ttk.Button(live, text="Use osu!'s selection",
+                   command=self.grab_selection).grid(row=0, column=0)
+        self.follow = tk.BooleanVar(value=self.saved.get('follow', False))
+        ttk.Checkbutton(live, text='Follow osu!', variable=self.follow,
+                        command=self.follow_changed).grid(row=0, column=1, padx=(8, 0))
+        self.nowplaying = ttk.Label(live, text='', foreground='#0a6')
+        self.nowplaying.grid(row=0, column=2, padx=(12, 0), sticky='w')
+
         ttk.Label(box, text='Pick a mapset, then the difficulties to rate. The new difficulties '
                             'are written straight into the Songs folder.',
-                  foreground='#666').grid(row=3, column=0, columnspan=2, sticky='w', pady=(6, 0))
+                  foreground='#666').grid(row=4, column=0, columnspan=2, sticky='w', pady=(6, 0))
 
         self.allmapsets = []
         self.diffpaths = []
+        self.osu = core.OsuMemory()
+        self.lastseen = None
         self.load_mapsets()
+        if self.follow.get():
+            self.follow_changed()
+
+    # ------------------------------------------------- what osu! has selected
+
+    def grab_selection(self, quiet=False):
+        """Select whatever difficulty osu! is sitting on right now."""
+        found = self.osu.selection()
+        if not found:
+            self.nowplaying.configure(text='')
+            if not quiet:
+                messagebox.showinfo('osu! not readable',
+                                    'Could not read a selected beatmap from osu!.\n\n'
+                                    'Start osu! and open song select, then try again.')
+            return False
+
+        folder, wanted = found.get('folder'), found.get('file')
+        self.nowplaying.configure(
+            text=f"osu!: {found.get('artist')} - {found.get('title')} [{found.get('difficulty')}]")
+
+        if folder not in self.allmapsets:
+            self.load_mapsets()
+        if folder not in self.shown:
+            #It is filtered out of the list, so drop the filter rather than fail silently.
+            self.filter.delete(0, 'end')
+            self.show_mapsets()
+        if folder not in self.shown:
+            if not quiet:
+                messagebox.showinfo('Not in this folder',
+                                    f'osu! has "{folder}" selected, but it is not in\n'
+                                    f'{self.songsdir.get().strip()}.\n\n'
+                                    'Check the Songs folder above.')
+            return False
+
+        n = self.shown.index(folder)
+        self.mapsets.selection_clear(0, 'end')
+        self.mapsets.selection_set(n)
+        self.mapsets.see(n)
+        self.show_difficulties()
+
+        for i, path in enumerate(self.diffpaths):
+            if os.path.basename(path) == wanted:
+                self.diffs.selection_clear(0, 'end')
+                self.diffs.selection_set(i)
+                self.diffs.see(i)
+                return True
+
+        if not quiet:
+            messagebox.showinfo('Difficulty not found',
+                                f'The mapset is selected, but "{wanted}" is not in it.')
+        return False
+
+    def follow_changed(self):
+        if self.follow.get():
+            self.grab_selection(quiet=True)
+            self.poll_osu()
+
+    def poll_osu(self):
+        if not self.follow.get():
+            return
+        found = self.osu.selection()
+        current = (found or {}).get('file')
+        if current and current != self.lastseen:
+            self.lastseen = current
+            self.grab_selection(quiet=True)
+        elif not found:
+            self.nowplaying.configure(text='')
+        self.after(700, self.poll_osu)
 
     # ------------------------------------------------------------------- songs
 
@@ -590,7 +670,8 @@ class App(ttk.Frame):
                        'tomp3': self.tomp3.get(),
                        'compress': self.compress.get(),
                        'outdir': self.outdir.get().strip(),
-                       'songsdir': self.songsdir.get().strip()})
+                       'songsdir': self.songsdir.get().strip(),
+                       'follow': self.follow.get()})
 
         self.output.configure(state='normal')
         self.output.delete('1.0', 'end')
