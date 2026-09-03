@@ -239,6 +239,7 @@ class App(ttk.Frame):
         self.tabs.bind('<<NotebookTabChanged>>', lambda _: self.after_idle(self.refresh_rates))
         self._build_files()
         self._build_songs()
+        self._build_manage()
 
     def _build_files(self):
         box = ttk.Frame(self.tabs, padding=8)
@@ -333,6 +334,100 @@ class App(ttk.Frame):
         self.load_mapsets()
         if self.follow.get():
             self.follow_changed()
+
+    def _build_manage(self):
+        box = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(box, text='  Clean up rate difficulties  ')
+        box.columnconfigure(0, weight=1)
+        box.rowconfigure(1, weight=1)
+
+        top = ttk.Frame(box)
+        top.grid(row=0, column=0, sticky='ew')
+        ttk.Button(top, text='Scan Songs folder', command=self.scan_generated).grid(row=0, column=0)
+        ttk.Button(top, text='Select all', command=lambda: self.made.selection_set(0, 'end')).grid(row=0, column=1, padx=4)
+        ttk.Button(top, text='Select none', command=lambda: self.made.selection_clear(0, 'end')).grid(row=0, column=2)
+        self.madetotal = ttk.Label(top, text='', foreground='#0a6')
+        self.madetotal.grid(row=0, column=3, padx=(12, 0))
+
+        wrap = ttk.Frame(box)
+        wrap.grid(row=1, column=0, sticky='nsew', pady=(6, 0))
+        wrap.columnconfigure(0, weight=1)
+        wrap.rowconfigure(0, weight=1)
+        self.made = tk.Listbox(wrap, height=9, selectmode='extended', activestyle='none',
+                               exportselection=False)
+        self.made.grid(row=0, column=0, sticky='nsew')
+        bar = ttk.Scrollbar(wrap, orient='vertical', command=self.made.yview)
+        bar.grid(row=0, column=1, sticky='ns')
+        self.made.configure(yscrollcommand=bar.set)
+        self.made.bind('<<ListboxSelect>>', lambda _: self.made_selected())
+
+        bottom = ttk.Frame(box)
+        bottom.grid(row=2, column=0, sticky='ew', pady=(6, 0))
+        self.deletebtn = ttk.Button(bottom, text='Delete selected…', command=self.delete_generated)
+        self.deletebtn.grid(row=0, column=0)
+        self.dropaudio = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bottom, text='Also delete audio nothing else uses',
+                        variable=self.dropaudio).grid(row=0, column=1, padx=(8, 0))
+
+        ttk.Label(box, text='Only difficulties this program created. Originals are never listed. '
+                            'Ones it did not stamp are marked, so check those before deleting.',
+                  foreground='#666').grid(row=3, column=0, sticky='w', pady=(6, 0))
+
+        self.generated = []
+
+    # ------------------------------------------------------ cleaning up
+
+    def scan_generated(self):
+        songs = self.songsdir.get().strip()
+        self.made.delete(0, 'end')
+        self.generated = core.find_generated(songs, log=self.log)
+        for g in self.generated:
+            self.made.insert('end', f'{core.human(g.size):>9s}   {g.label}')
+        total = sum(g.size for g in self.generated)
+        waste = sum(core.audio_waste(self.generated).values()) if self.generated else 0
+        self.madetotal.configure(
+            text=f'{len(self.generated)} found, {core.human(total + waste)} with their audio')
+        self.made_selected()
+        if not self.generated:
+            self.log('(i) No rate difficulties of this program found in the Songs folder.')
+
+    def made_selected(self):
+        picked = [self.generated[n] for n in self.made.curselection()]
+        if not picked:
+            self.deletebtn.configure(text='Delete selected…')
+            return
+        size = sum(g.size for g in picked) + sum(core.audio_waste(picked).values())
+        self.deletebtn.configure(text=f'Delete {len(picked)} ({core.human(size)})…')
+
+    def delete_generated(self):
+        picked = [self.generated[n] for n in self.made.curselection()]
+        if not picked:
+            messagebox.showinfo('Nothing selected', 'Pick the difficulties you want removed.')
+            return
+
+        waste = core.audio_waste(picked) if self.dropaudio.get() else {}
+        size = sum(g.size for g in picked) + sum(waste.values())
+        unstamped = [g for g in picked if not g.marked]
+
+        warning = ''
+        if unstamped:
+            warning = (f'\n\n{len(unstamped)} of these were not stamped by this program and '
+                       f'were identified only by their name. Check them first:\n  '
+                       + '\n  '.join(g.label.split('|')[-1].strip() for g in unstamped[:6]))
+
+        if not messagebox.askyesno(
+                'Delete rate difficulties',
+                f'Permanently delete {len(picked)} difficulties'
+                + (f' and {len(waste)} audio files' if waste else '')
+                + f', freeing {core.human(size)}?\n\n'
+                  'Original difficulties are not touched.' + warning):
+            return
+
+        self.output.configure(state='normal')
+        self.output.delete('1.0', 'end')
+        self.output.configure(state='disabled')
+        core.delete_generated(picked, log=self.log, audio=self.dropaudio.get())
+        self.scan_generated()
 
     # ------------------------------------------------- what osu! has selected
 
@@ -656,7 +751,14 @@ class App(ttk.Frame):
             self.button.configure(text='Stopping…', state='disabled')
             return
 
-        ratemode = self.tabs.index('current') == 1
+        tab = self.tabs.index('current')
+        if tab == 2:
+            messagebox.showinfo('Nothing to convert',
+                                'This tab removes rate difficulties. Use "Delete selected" '
+                                'below the list.')
+            return
+
+        ratemode = tab == 1
         if ratemode:
             inputs = [self.diffpaths[n] for n in self.diffs.curselection()]
             if not inputs:

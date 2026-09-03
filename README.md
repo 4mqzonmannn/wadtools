@@ -35,6 +35,17 @@ running osu! process, so osu! has to be open; nothing is written to it.
 Nothing already in the folder is touched or replaced, and the original difficulty stays
 exactly as it was.
 
+### Clean up rate difficulties
+
+Rate difficulties are written into the Songs folder and stay there, one extra audio file
+each, so they add up. This tab scans for the ones this program made, shows what they cost
+in disk space, and removes the ones you pick.
+
+Original difficulties are never listed and never touched, and a rate's audio is only
+removed once nothing left in that folder still plays it. Difficulties made before this
+program started stamping its output — or by another rate changer — are found by their
+name instead and flagged as guesses, so check those before deleting.
+
 ### Rates
 
 Rates run from **0.5x to 2.0x in 0.05 steps**. **Drag across the strip** to take a whole
@@ -66,6 +77,15 @@ pitch shift instead.
 With **Convert audio to mp3** turned off, the sped-up audio stays in the container the
 song already used (ogg, opus, flac, wav, m4a). Anything else becomes an mp3.
 
+## Running the tests
+
+    python -m unittest discover -s tests
+
+Only the standard library, so nothing to install. The suite covers the things that have
+actually broken here: Malody's zero denominators, the `scroll` -> `scale` rename, the
+bar/beat/48th grid the effect array uses, timestamps large enough to reach scientific
+notation, storyboard rescaling, and the rules the cleanup tab deletes by.
+
 ## Disclaimer
 
 * This program is tested in **Windows** only. Execution in the other OS's not guaranteed.
@@ -78,6 +98,12 @@ This might cause some unexpected and possibly disappointing consequences, such a
 * Rate difficulties only rescale time. HP and OD are left at the values the original chart converted to.
 
 ## Changelog
+
+### **vFinal-fork8**
+
+* **A tab for cleaning up rate difficulties.** Scan the Songs folder, see what they and their audio cost, and delete the ones you no longer want. Originals are never listed, and audio is only removed when nothing left plays it
+* Rate difficulties are stamped with a marker line, so they can be recognised later rather than guessed at from their names. Older ones are still found by name and flagged as such
+* **A test suite** covering the format edge cases that have caused every bug so far: `python -m unittest discover -s tests`
 
 ### **vFinal-fork7**
 

@@ -17,7 +17,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from shutil import rmtree, which
 
-VERSION = 'Final-fork7'
+VERSION = 'Final-fork8'
 DATE = 'September 3rd, 2026'
 
 MODE_KEY = 0            #Malody's mode id for Key (the only one osu!mania can hold)
@@ -45,6 +45,21 @@ def sanitize(name):
 
 def ratetag(rate):
     return f'{rate:g}'
+
+
+#Stamped into every rate difficulty this program writes, so they can be found again and
+#cleaned up later without guessing from file names. osu! ignores lines it does not
+#recognise, and other rate changers put a line of their own here too.
+MARKER = '//malody2osu'
+
+
+def marker_line(rate, source=''):
+    return f'{MARKER} rate={ratetag(rate)}x source={source}'
+
+
+#Difficulty names this program produces end in " 1.2x". Used to recognise older rate
+#difficulties, made before the marker existed.
+RATE_SUFFIX = re.compile(r'\s(\d+(?:\.\d+)?)x$')
 
 
 def number(value, integer=True):
@@ -294,6 +309,7 @@ class Chart:
         with open(target, mode='w', encoding='utf-8') as osu:
             osu.write('\n'.join([
                 'osu file format v14',
+                *([marker_line(rate, os.path.basename(self.path))] if rate != 1 else []),
                 '',
                 '[General]',
                 f'AudioFilename: {audio}',
@@ -831,6 +847,11 @@ def rate_osu(path, rate, job, log=lambda m: None):
     for name, lines in sections:
         if name is not None:
             out.append(f'[{name}]')
+        elif lines:
+            #The format header. Stamp the copy so it can be found and cleaned up later.
+            out.append(lines[0])
+            out.append(marker_line(rate, os.path.basename(path)))
+            continue
 
         for stored in lines:
             if name == 'General':
@@ -944,6 +965,143 @@ def _positive(text):
         return float(text) > 0
     except ValueError:
         return True
+
+
+def osu_head(path, size=8192):
+    """The fields near the top of an .osu, without reading the whole file.
+
+    [General] and [Metadata] always come first, so a few kilobytes is enough to know
+    what a difficulty is - and a Songs folder holds thousands of these."""
+    try:
+        with open(path, encoding='utf-8-sig', errors='replace') as fp:
+            head = fp.read(size)
+    except OSError:
+        return {}
+
+    found = {'marker': None}
+    for stored in head.splitlines():
+        if stored.startswith(MARKER):
+            found['marker'] = stored
+        elif stored.startswith('[') and stored.endswith(']') and stored not in ('[General]', '[Metadata]'):
+            if 'Version' in found and 'AudioFilename' in found:
+                break
+        elif ':' in stored:
+            key, _, value = stored.partition(':')
+            if key.strip() in ('AudioFilename', 'Version', 'Title', 'Artist', 'Creator'):
+                found[key.strip()] = value.strip()
+    return found
+
+
+class Generated:
+    """One rate difficulty this program left in the Songs folder."""
+
+    def __init__(self, path, head):
+        self.path = path
+        self.folder = os.path.dirname(path)
+        self.mapset = os.path.basename(self.folder)
+        self.version = head.get('Version', '')
+        self.audio = head.get('AudioFilename', '')
+        self.marked = bool(head.get('marker'))
+        found = RATE_SUFFIX.search(self.version)
+        self.rate = float(found.group(1)) if found else None
+        try:
+            self.size = os.path.getsize(path)
+        except OSError:
+            self.size = 0
+
+    @property
+    def label(self):
+        sure = '' if self.marked else '  (not stamped - identified by its name)'
+        return f'{self.mapset}  |  [{self.version}]{sure}'
+
+
+def find_generated(songs, log=lambda m: None, progress=None, cancelled=lambda: False):
+    """Every rate difficulty in the Songs folder that this program made.
+
+    A stamped file is certain. One that merely ends in " 1.2x" is only a guess, so it is
+    reported as such rather than quietly swept up with the rest."""
+    if not os.path.isdir(songs):
+        log(f'[X] {songs} is not a folder.')
+        return []
+
+    folders = [e.path for e in os.scandir(songs) if e.is_dir()]
+    found = []
+    for n, folder in enumerate(folders, 1):
+        if cancelled():
+            break
+        for path in glob.glob(os.path.join(folder, '*.osu')):
+            head = osu_head(path)
+            version = head.get('Version', '')
+            if head.get('marker') or RATE_SUFFIX.search(version):
+                found.append(Generated(path, head))
+        if progress:
+            progress(n, len(folders))
+
+    found.sort(key=lambda g: (g.mapset.lower(), g.version.lower()))
+    return found
+
+
+def audio_waste(items):
+    """Audio files that would stop being used once `items` are deleted.
+
+    A rate's audio is shared by every difficulty made at that rate, so it can only go
+    when nothing left in the folder still points at it."""
+    doomed = {os.path.normcase(g.path) for g in items}
+    waste = {}
+    for folder in {g.folder for g in items}:
+        wanted = {g.audio for g in items if g.folder == folder and g.audio}
+        still = set()
+        for path in glob.glob(os.path.join(folder, '*.osu')):
+            if os.path.normcase(path) in doomed:
+                continue
+            still.add(osu_head(path).get('AudioFilename', ''))
+        for name in wanted - still:
+            full = os.path.join(folder, name)
+            if os.path.isfile(full):
+                waste[full] = os.path.getsize(full)
+    return waste
+
+
+def delete_generated(items, log=print, audio=True):
+    """Remove the given rate difficulties, and the audio nothing else needs any more."""
+    waste = audio_waste(items) if audio else {}
+    freed = 0
+    gone = 0
+
+    for g in items:
+        try:
+            os.remove(g.path)
+        except OSError as e:
+            log(f'[!] Could not remove {os.path.basename(g.path)} ({e}).')
+            continue
+        freed += g.size
+        gone += 1
+        log(f'[O] Removed: {os.path.basename(g.path)}')
+
+    for path, size in waste.items():
+        #Only now that the .osu files are gone: if one failed to delete, it still needs
+        #its audio, so check once more rather than trusting the earlier scan.
+        folder = os.path.dirname(path)
+        name = os.path.basename(path)
+        if any(osu_head(p).get('AudioFilename') == name for p in glob.glob(os.path.join(folder, '*.osu'))):
+            continue
+        try:
+            os.remove(path)
+        except OSError as e:
+            log(f'[!] Could not remove {name} ({e}).')
+            continue
+        freed += size
+        log(f'[O] Removed: {name}')
+
+    log(f'\n(i) Removed {gone} difficulties, freeing {human(freed)}.')
+    return gone, freed
+
+
+def human(size):
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if size < 1024 or unit == 'GB':
+            return f'{size:.0f} {unit}' if unit == 'B' else f'{size:.1f} {unit}'
+        size /= 1024
 
 
 def run_rates(paths, opts, log=print, progress=None, cancelled=lambda: False):
