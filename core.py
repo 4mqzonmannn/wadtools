@@ -17,7 +17,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from shutil import rmtree, which
 
-VERSION = 'Final-fork4'
+VERSION = 'Final-fork5'
 DATE = 'September 3rd, 2026'
 
 MODE_KEY = 0            #Malody's mode id for Key (the only one osu!mania can hold)

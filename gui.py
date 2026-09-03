@@ -46,21 +46,38 @@ def dropped_paths(data):
         found.append(buf)
     return found
 
-SETTINGS = os.path.join(
+#Saved options used to live next to the program. The program usually lives on the
+#Desktop, so that dropped a settings.json there on every run. Keep them where Windows
+#keeps per-user state instead, and move an old file over the first time it is seen.
+SETTINGS = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'),
+                        'malody2osu', 'settings.json')
+
+LEGACY_SETTINGS = os.path.join(
     os.path.dirname(sys.executable if getattr(sys, 'frozen', False) else os.path.abspath(__file__)),
     'settings.json')
 
 
 def load_settings():
-    try:
-        with open(SETTINGS, encoding='utf-8') as fp:
-            return json.load(fp)
-    except Exception:
-        return {}
+    for path in (SETTINGS, LEGACY_SETTINGS):
+        try:
+            with open(path, encoding='utf-8') as fp:
+                saved = json.load(fp)
+        except Exception:
+            continue
+        if path is LEGACY_SETTINGS:
+            #Carry the old file over, then take it off the Desktop.
+            save_settings(saved)
+            try:
+                os.remove(LEGACY_SETTINGS)
+            except OSError:
+                pass
+        return saved
+    return {}
 
 
 def save_settings(data):
     try:
+        os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
         with open(SETTINGS, 'w', encoding='utf-8') as fp:
             json.dump(data, fp, indent=2)
     except OSError:

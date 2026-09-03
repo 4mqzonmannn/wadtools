@@ -34,8 +34,8 @@ range at once; press a selected cell and drag to clear a range. Slower and faste
 the original are coloured apart, and 1.00x is not in the strip at all because the
 original speed is always there already.
 
-Your rates and options are saved to `settings.json` next to the program, so the next
-conversion at the same rates is just "add files, press Convert".
+Your rates and options are saved to `%LOCALAPPDATA%\malody2osu\settings.json`, so the
+next conversion at the same rates is just "add files, press Convert".
 
 ### Console version
 
@@ -70,6 +70,10 @@ This might cause some unexpected and possibly disappointing consequences, such a
 * Rate difficulties only rescale time. HP and OD are left at the values the original chart converted to.
 
 ## Changelog
+
+### **vFinal-fork5**
+
+* Saved options moved to `%LOCALAPPDATA%\malody2osu\settings.json`. They used to be written next to the program, which meant a `settings.json` appearing on the Desktop after every run. An existing file is moved over the first time the program starts, so nothing is lost
 
 ### **vFinal-fork4**
 
