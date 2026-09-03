@@ -17,7 +17,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from shutil import rmtree, which
 
-VERSION = 'Final-fork8'
+VERSION = 'Final-fork9'
 DATE = 'September 3rd, 2026'
 
 MODE_KEY = 0            #Malody's mode id for Key (the only one osu!mania can hold)
@@ -73,17 +73,32 @@ def number(value, integer=True):
     return '0' if text in ('', '-', '-0') else text
 
 
-def findffmpeg():
-    exe = which('ffmpeg')
-    if exe:
-        return exe
-    #Fall back to an ffmpeg.exe dropped next to the program.
-    here = os.path.dirname(sys.executable if getattr(sys, 'frozen', False) else os.path.abspath(__file__))
-    local = os.path.join(here, 'ffmpeg.exe')
-    return local if os.path.isfile(local) else None
+def program_dir():
+    return os.path.dirname(sys.executable if getattr(sys, 'frozen', False)
+                           else os.path.abspath(__file__))
+
+
+def findffmpeg(saved=''):
+    """Locate ffmpeg: where the user pointed us, then beside us, then on PATH.
+
+    Beside the program comes before PATH because that is where someone handed this
+    program will have put it, and it is the copy they meant to use."""
+    if saved and os.path.isfile(saved):
+        return saved
+    local = os.path.join(program_dir(), 'ffmpeg.exe')
+    if os.path.isfile(local):
+        return local
+    return which('ffmpeg')
 
 
 FFMPEG = findffmpeg()
+
+
+def set_ffmpeg(path):
+    """Point at a particular ffmpeg.exe, or re-run the search when given nothing."""
+    global FFMPEG
+    FFMPEG = findffmpeg(path)
+    return FFMPEG
 
 
 def samplerate(src, default=44100):

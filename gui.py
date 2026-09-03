@@ -208,6 +208,7 @@ class App(ttk.Frame):
         self.columnconfigure(0, weight=1)
 
         self.saved = load_settings()
+        core.set_ffmpeg(self.saved.get('ffmpeg', ''))
         self.messages = queue.Queue()
         self.worker = None
         self.stop = threading.Event()
@@ -223,11 +224,13 @@ class App(ttk.Frame):
         self.register_drops(master)
         self.poll()
 
+        self.show_ffmpeg()
         if not core.FFMPEG:
-            self.log('[!] ffmpeg was not found on your PATH and there is no ffmpeg.exe next '
-                     'to this program.')
-            self.log('[!] Charts still convert, but the audio cannot be converted to mp3 or '
-                     'sped up for rate difficulties.')
+            self.log('[!] ffmpeg was not found. Charts still convert, but the audio cannot be')
+            self.log('[!] turned into mp3 or sped up, so rate difficulties would play at the')
+            self.log('[!] original speed.')
+            self.log('[!] Put ffmpeg.exe next to this program, or press Locate… under Options.')
+            self.after(400, self.nag_ffmpeg)
 
     # ------------------------------------------------------------------ layout
 
@@ -588,6 +591,11 @@ class App(ttk.Frame):
         ttk.Checkbutton(row, text='Convert audio to mp3', variable=self.tomp3).grid(row=0, column=1, padx=(0, 16))
         ttk.Checkbutton(row, text='Pack into .osz', variable=self.compress).grid(row=0, column=2)
 
+        ttk.Label(box, text='ffmpeg:').grid(row=4, column=0, sticky='w', pady=(8, 0))
+        self.ffmpeg = ttk.Label(box, text='', foreground='#666')
+        self.ffmpeg.grid(row=4, column=1, sticky='w', padx=(6, 6), pady=(8, 0))
+        ttk.Button(box, text='Locate…', command=self.pick_ffmpeg).grid(row=4, column=2, pady=(8, 0))
+
         ttk.Label(box, text='Tags:').grid(row=1, column=0, sticky='w', pady=(8, 0))
         self.tags = ttk.Entry(box)
         self.tags.grid(row=1, column=1, sticky='ew', padx=(6, 6), pady=(8, 0))
@@ -677,6 +685,43 @@ class App(ttk.Frame):
             return
         for f in sorted(core.walk(folder)):
             self.add(f)
+
+    def nag_ffmpeg(self):
+        """Say it once, plainly, the first time someone opens this without ffmpeg."""
+        if messagebox.askyesno(
+                'ffmpeg not found',
+                'ffmpeg is missing, so this program cannot convert the audio to mp3 or '
+                'speed it up.\n\n'
+                'Charts still convert, but every rate difficulty would play against the '
+                'original, unsped audio.\n\n'
+                'Two ways to fix it:\n'
+                '  • put ffmpeg.exe in the same folder as this program\n'
+                '  • or press Locate… and point at an ffmpeg.exe you already have\n\n'
+                'Open the ffmpeg download page now?'):
+            import webbrowser
+            webbrowser.open('https://www.gyan.dev/ffmpeg/builds/')
+
+    def show_ffmpeg(self):
+        if core.FFMPEG:
+            where = core.FFMPEG
+            if len(where) > 58:
+                where = '…' + where[-57:]
+            self.ffmpeg.configure(text=where, foreground='#0a6')
+        else:
+            self.ffmpeg.configure(
+                text='not found — rate difficulties will use the original, unsped audio',
+                foreground='#b00')
+
+    def pick_ffmpeg(self):
+        picked = filedialog.askopenfilename(title='Where is ffmpeg.exe?',
+                                            filetypes=[('ffmpeg', 'ffmpeg.exe'),
+                                                       ('Programs', '*.exe')])
+        if not picked:
+            return
+        core.set_ffmpeg(picked)
+        self.show_ffmpeg()
+        if core.FFMPEG:
+            self.log(f'(i) Using {core.FFMPEG}')
 
     def pick_outdir(self):
         folder = filedialog.askdirectory(title='Where should the .osz files go?')
@@ -790,6 +835,7 @@ class App(ttk.Frame):
                        'tomp3': self.tomp3.get(),
                        'compress': self.compress.get(),
                        'tags': self.tags.get().strip(),
+                       'ffmpeg': core.FFMPEG or '',
                        'outdir': self.outdir.get().strip(),
                        'songsdir': self.songsdir.get().strip(),
                        'follow': self.follow.get()})
@@ -815,9 +861,13 @@ class App(ttk.Frame):
                     created = core.run(inputs, opts, outdir, log=self.log,
                                        progress=report, cancelled=self.stop.is_set)
             except Exception:
+                report = traceback.format_exc()
                 self.log('[X] FATAL ERROR')
-                for chunk in traceback.format_exc().splitlines():
+                for chunk in report.splitlines():
                     self.log('    ' + chunk)
+                saved = crash_log(report)
+                if saved:
+                    self.log(f'[X] Saved a crash log to {saved}')
                 created = []
             self.messages.put(('done', created))
 
@@ -840,6 +890,23 @@ class App(ttk.Frame):
                 pass
 
 
+def crash_log(text):
+    """Leave a crash where whoever is running this can find and send it."""
+    from datetime import datetime
+    folder = os.path.dirname(SETTINGS)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f'CrashLog_{datetime.now():%Y%m%d%H%M%S}.log')
+        with open(path, 'w', encoding='utf-8') as fp:
+            fp.write(f'malody2osu v{core.VERSION}\n')
+            fp.write(f'python {sys.version}\n')
+            fp.write(f'ffmpeg {core.FFMPEG}\n\n')
+            fp.write(text)
+        return path
+    except OSError:
+        return None
+
+
 def main():
     root = TkinterDnD.Tk() if TkinterDnD else tk.Tk()
     root.title(f'Malody to osu!mania Converter v{core.VERSION}')
@@ -850,6 +917,14 @@ def main():
         root.iconbitmap(os.path.join(here, 'favicon.ico'))
     except tk.TclError:
         pass  #The icon is decoration, not a reason to refuse to start.
+
+    def failed(kind, value, tb):
+        report = ''.join(traceback.format_exception(kind, value, tb))
+        saved = crash_log(report)
+        where = f'A crash log was saved to:\n{saved}' if saved else 'No crash log could be written.'
+        messagebox.showerror('Something went wrong', f'{value}\n\n{where}')
+
+    root.report_callback_exception = failed
     App(root, files=sys.argv[1:])
     root.mainloop()
 
