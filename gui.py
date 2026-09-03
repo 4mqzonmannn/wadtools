@@ -220,6 +220,7 @@ class App(ttk.Frame):
         for f in files:
             self.add(f)
         self.refresh_rates()
+        self.register_drops(master)
         self.poll()
 
         if not core.FFMPEG:
@@ -263,12 +264,6 @@ class App(ttk.Frame):
                 '.mc, .mcz and .zip. You can also drop files onto the program icon.')
         ttk.Label(box, text=hint, foreground='#666').grid(row=1, column=0, columnspan=3,
                                                           sticky='w', pady=(6, 0))
-
-        if DND_FILES:
-            #Dropping is only meaningful for the Malody tab, so switch to it on a drop.
-            for target in (box, self.files):
-                target.drop_target_register(DND_FILES)
-                target.dnd_bind('<<Drop>>', self.on_drop)
 
     def _build_songs(self):
         box = ttk.Frame(self.tabs, padding=8)
@@ -498,13 +493,19 @@ class App(ttk.Frame):
         ttk.Checkbutton(row, text='Convert audio to mp3', variable=self.tomp3).grid(row=0, column=1, padx=(0, 16))
         ttk.Checkbutton(row, text='Pack into .osz', variable=self.compress).grid(row=0, column=2)
 
-        ttk.Label(box, text='Output:').grid(row=1, column=0, sticky='w', pady=(8, 0))
+        ttk.Label(box, text='Tags:').grid(row=1, column=0, sticky='w', pady=(8, 0))
+        self.tags = ttk.Entry(box)
+        self.tags.grid(row=1, column=1, sticky='ew', padx=(6, 6), pady=(8, 0))
+        self.tags.insert(0, self.saved.get('tags', ''))
+        ttk.Label(box, text='space separated', foreground='#666').grid(row=1, column=2, pady=(8, 0))
+
+        ttk.Label(box, text='Output:').grid(row=2, column=0, sticky='w', pady=(8, 0))
         self.outdir = ttk.Entry(box)
-        self.outdir.grid(row=1, column=1, sticky='ew', padx=(6, 6), pady=(8, 0))
+        self.outdir.grid(row=2, column=1, sticky='ew', padx=(6, 6), pady=(8, 0))
         self.outdir.insert(0, self.saved.get('outdir', ''))
-        ttk.Button(box, text='Browse…', command=self.pick_outdir).grid(row=1, column=2, pady=(8, 0))
+        ttk.Button(box, text='Browse…', command=self.pick_outdir).grid(row=2, column=2, pady=(8, 0))
         ttk.Label(box, text='Leave the output empty to write next to the files you converted.',
-                  foreground='#666').grid(row=2, column=0, columnspan=3, sticky='w', pady=(4, 0))
+                  foreground='#666').grid(row=3, column=0, columnspan=3, sticky='w', pady=(4, 0))
 
     def _build_run(self):
         row = ttk.Frame(self)
@@ -533,6 +534,22 @@ class App(ttk.Frame):
             return
         if path not in self.files.get(0, 'end'):
             self.files.insert('end', path)
+
+    def register_drops(self, widget):
+        """Make every widget in the window a drop target.
+
+        tkdnd registers a target per widget and does not let a drop fall through to the
+        parent, so registering the window alone leaves every button, label and list in
+        it inert - which reads as drag and drop simply not working."""
+        if not DND_FILES:
+            return
+        try:
+            widget.drop_target_register(DND_FILES)
+            widget.dnd_bind('<<Drop>>', self.on_drop)
+        except Exception:
+            pass  #Some widgets refuse; the rest of the window still accepts drops.
+        for child in widget.winfo_children():
+            self.register_drops(child)
 
     def on_drop(self, event):
         added = 0
@@ -661,7 +678,8 @@ class App(ttk.Frame):
         opts = core.Options(rates=self.chosen_rates(),
                             keeppitch=self.keeppitch.get(),
                             tomp3=self.tomp3.get(),
-                            compress=self.compress.get())
+                            compress=self.compress.get(),
+                            tags=self.tags.get().strip())
         outdir = self.outdir.get().strip() or None
 
         save_settings({'rates': self.strip.get(),
@@ -669,6 +687,7 @@ class App(ttk.Frame):
                        'keeppitch': self.keeppitch.get(),
                        'tomp3': self.tomp3.get(),
                        'compress': self.compress.get(),
+                       'tags': self.tags.get().strip(),
                        'outdir': self.outdir.get().strip(),
                        'songsdir': self.songsdir.get().strip(),
                        'follow': self.follow.get()})

@@ -17,7 +17,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from shutil import rmtree, which
 
-VERSION = 'Final-fork6'
+VERSION = 'Final-fork7'
 DATE = 'September 3rd, 2026'
 
 MODE_KEY = 0            #Malody's mode id for Key (the only one osu!mania can hold)
@@ -147,11 +147,12 @@ class Skipped(Exception):
 
 
 class Options:
-    def __init__(self, rates=None, keeppitch=True, tomp3=True, compress=True):
+    def __init__(self, rates=None, keeppitch=True, tomp3=True, compress=True, tags=''):
         self.rates = sorted({round(float(r), 4) for r in (rates or [])} | {1.0})
         self.keeppitch = keeppitch   #False gives a nightcore style pitch shift
         self.tomp3 = tomp3           #convert the audio to mp3 even at 1.0x
         self.compress = compress     #pack the results into .osz
+        self.tags = tags             #written into the Tags field; empty leaves it blank
 
 
 class Chart:
@@ -284,7 +285,7 @@ class Chart:
         return f'{sanitize(self.artist)} - {sanitize(self.title)} ' \
                f'({sanitize(self.creator)}) [{sanitize(self.version + suffix)}].osu'
 
-    def write(self, target, rate, audio, log=lambda m: None):
+    def write(self, target, rate, audio, tags='', log=lambda m: None):
         """Write this chart to `target` as an .osu playing `rate` times faster."""
         col = lambda column: int(512 * (2 * column + 1) / (2 * self.keys))
         suffix = '' if rate == 1 else f' {ratetag(rate)}x'
@@ -319,8 +320,8 @@ class Chart:
                 f'ArtistUnicode:{self.artistorg}',
                 f'Creator:{self.creator}',
                 f'Version:{self.version}{suffix}',
-                'Source:Malody',
-                'Tags:',
+                'Source:',
+                f'Tags:{tags}',
                 'BeatmapID:0',
                 'BeatmapSetID:-1',
                 '',
@@ -482,7 +483,8 @@ class Job:
             suffix = '' if rate == 1 else f' {ratetag(rate)}x'
             target = f'{os.path.splitext(path)[0]}{suffix}.osu'
             audio = self.audio_for(source, rate) if source else ''
-            chart.write(target, rate, os.path.basename(audio) if audio else '', self.log)
+            chart.write(target, rate, os.path.basename(audio) if audio else '',
+                        self.opts.tags, self.log)
             osus.append((target, chart.diffname(rate)))
             if audio:
                 audios.append(audio)
@@ -820,6 +822,7 @@ def rate_osu(path, rate, job, log=lambda m: None):
 
     version = osu_field(sections, 'Metadata', 'Version')
     artist = osu_field(sections, 'Metadata', 'Artist')
+    tags = job.opts.tags
     title = osu_field(sections, 'Metadata', 'Title')
     creator = osu_field(sections, 'Metadata', 'Creator')
 
@@ -843,6 +846,9 @@ def rate_osu(path, rate, job, log=lambda m: None):
                 elif stored.lower().startswith('beatmapid:'):
                     #This is no longer the submitted map, so do not claim its id.
                     stored = 'BeatmapID:0'
+                elif tags and stored.lower().startswith('tags:'):
+                    #Only when something was typed - otherwise keep the map's own tags.
+                    stored = f'Tags:{tags}'
 
             elif name == 'Events':
                 parts = stored.split(',')

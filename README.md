@@ -14,8 +14,12 @@ program, so this fork keeps it working and adds rate difficulties.
 
 ### Convert Malody charts
 
-**Drop .mc / .mcz / .zip files onto the window** (or onto the program icon), or use
-**Add files…**. Pick your rates, press **Convert**, and run the .osz files that come out.
+**Drop .mc / .mcz / .zip files anywhere on the window** (or onto the program icon), or
+use **Add files…**. Pick your rates, press **Convert**, and run the .osz files that come
+out. Dropping a folder adds every chart inside it.
+
+The **Tags** box under Options fills in the beatmap's `Tags` field. Left empty, converted
+charts get no tags, and rate difficulties of existing maps keep the tags they already had.
 
 ### Rate an existing beatmap
 
@@ -74,6 +78,12 @@ This might cause some unexpected and possibly disappointing consequences, such a
 * Rate difficulties only rescale time. HP and OD are left at the values the original chart converted to.
 
 ## Changelog
+
+### **vFinal-fork7**
+
+* **Fixed dropping files onto the window doing nothing.** tkdnd registers a drop target per widget and a drop does not fall through to the parent, so only the file list and the bare tab background had ever accepted one. Every widget in the window is registered now
+* **A Tags box**, written into the converted beatmap's `Tags` field. It also overwrites the tags of a rate difficulty when something is typed in it
+* `Source` is no longer set to `Malody`
 
 ### **vFinal-fork6**
 
