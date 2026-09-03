@@ -17,6 +17,35 @@ from tkinter import ttk, filedialog, messagebox
 
 import core
 
+try:
+    #Optional: without it the window simply cannot be dropped onto, and files still
+    #arrive by dropping them on the program icon or through Add files.
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+except Exception:
+    TkinterDnD = DND_FILES = None
+
+
+def dropped_paths(data):
+    """Split the path list a drop hands over.
+
+    Paths with spaces arrive wrapped in braces, the rest are separated by spaces."""
+    found, buf, brace = [], '', False
+    for ch in data:
+        if ch == '{' and not buf:
+            brace = True
+        elif ch == '}' and brace:
+            found.append(buf)
+            buf, brace = '', False
+        elif ch == ' ' and not brace:
+            if buf:
+                found.append(buf)
+            buf = ''
+        else:
+            buf += ch
+    if buf:
+        found.append(buf)
+    return found
+
 SETTINGS = os.path.join(
     os.path.dirname(sys.executable if getattr(sys, 'frozen', False) else os.path.abspath(__file__)),
     'settings.json')
@@ -188,6 +217,8 @@ class App(ttk.Frame):
         self.tabs = ttk.Notebook(self)
         self.tabs.grid(row=0, column=0, sticky='nsew', pady=(0, 8))
         self.rowconfigure(0, weight=1)
+        #The event fires before the notebook reports the new tab, so ask again once idle.
+        self.tabs.bind('<<NotebookTabChanged>>', lambda _: self.after_idle(self.refresh_rates))
         self._build_files()
         self._build_songs()
 
@@ -210,8 +241,17 @@ class App(ttk.Frame):
         ttk.Button(side, text='Remove', command=self.remove_selected).grid(sticky='ew', pady=(4, 0))
         ttk.Button(side, text='Clear', command=lambda: self.files.delete(0, 'end')).grid(sticky='ew', pady=(4, 0))
 
-        ttk.Label(box, text='.mc, .mcz and .zip. You can also drop files onto the program icon.',
-                  foreground='#666').grid(row=1, column=0, columnspan=3, sticky='w', pady=(6, 0))
+        hint = ('.mc, .mcz and .zip. Drop them anywhere in this window, or onto the program icon.'
+                if DND_FILES else
+                '.mc, .mcz and .zip. You can also drop files onto the program icon.')
+        ttk.Label(box, text=hint, foreground='#666').grid(row=1, column=0, columnspan=3,
+                                                          sticky='w', pady=(6, 0))
+
+        if DND_FILES:
+            #Dropping is only meaningful for the Malody tab, so switch to it on a drop.
+            for target in (box, self.files):
+                target.drop_target_register(DND_FILES)
+                target.dnd_bind('<<Drop>>', self.on_drop)
 
     def _build_songs(self):
         box = ttk.Frame(self.tabs, padding=8)
@@ -397,6 +437,25 @@ class App(ttk.Frame):
         if path not in self.files.get(0, 'end'):
             self.files.insert('end', path)
 
+    def on_drop(self, event):
+        added = 0
+        for path in dropped_paths(event.data):
+            path = path.strip()
+            if os.path.isdir(path):
+                for f in sorted(core.walk(path)):
+                    before = self.files.size()
+                    self.add(f)
+                    added += self.files.size() - before
+            else:
+                before = self.files.size()
+                self.add(path)
+                added += self.files.size() - before
+        self.tabs.select(0)
+        if added:
+            self.log(f'(i) Added {added} file(s).')
+        else:
+            self.log('[!] Nothing dropped that this program converts (.mc, .mcz, .zip).')
+
     def pick_files(self):
         for f in filedialog.askopenfilenames(
                 title='Add Malody charts',
@@ -438,6 +497,13 @@ class App(ttk.Frame):
 
     def refresh_rates(self, *_):
         rates = core.Options(rates=self.chosen_rates()).rates
+        #Rating a beatmap that is already in the Songs folder never re-creates the
+        #original, so counting 1x there would promise a difficulty that is not made.
+        if getattr(self, 'tabs', None) is not None and self.tabs.index('current') == 1:
+            rates = [r for r in rates if r != 1.0]
+        if not rates:
+            self.summary.configure(text='No rates picked yet.')
+            return
         self.summary.configure(text=f'{len(rates)} difficulties: '
                                     + ', '.join(f'{core.ratetag(r)}x' for r in rates))
 
@@ -556,7 +622,7 @@ class App(ttk.Frame):
 
 
 def main():
-    root = tk.Tk()
+    root = TkinterDnD.Tk() if TkinterDnD else tk.Tk()
     root.title(f'Malody to osu!mania Converter v{core.VERSION}')
     root.minsize(760, 720)
     try:

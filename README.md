@@ -14,8 +14,8 @@ program, so this fork keeps it working and adds rate difficulties.
 
 ### Convert Malody charts
 
-Either **drop .mc / .mcz / .zip files onto the program icon**, or use **Add files…**.
-Pick your rates, press **Convert**, and run the .osz files that come out.
+**Drop .mc / .mcz / .zip files onto the window** (or onto the program icon), or use
+**Add files…**. Pick your rates, press **Convert**, and run the .osz files that come out.
 
 ### Rate an existing beatmap
 
@@ -52,8 +52,11 @@ it on your `PATH`, or drop `ffmpeg.exe` next to this program.
 Without ffmpeg the charts still convert, but the audio is packed in whatever format the
 .mc file used and rate difficulties will run against the original, unsped audio.
 
-Rate difficulties keep the original pitch. For a nightcore style pitch shift, set
-`KEEPPITCH = False` at the top of `convert.py`.
+Rate difficulties keep the original pitch. Untick **Keep pitch** for a nightcore style
+pitch shift instead.
+
+With **Convert audio to mp3** turned off, the sped-up audio stays in the container the
+song already used (ogg, opus, flac, wav, m4a). Anything else becomes an mp3.
 
 ## Disclaimer
 
@@ -67,6 +70,17 @@ This might cause some unexpected and possibly disappointing consequences, such a
 * Rate difficulties only rescale time. HP and OD are left at the values the original chart converted to.
 
 ## Changelog
+
+### **vFinal-fork4**
+
+* **Fixed rate difficulties of long maps being unreadable.** Timestamps past 999999 came out as `1.2e+06`, which osu! cannot parse - a ten minute map at 0.5x was enough to reach it
+* **Fixed rate audio silently staying at the original speed** when *Convert audio to mp3* was off and the song was not already an mp3. The encoder was hardcoded to mp3 whatever the container was, so ffmpeg failed and the original file was used instead. Each container now gets an encoder that fits it, and a failed encode no longer leaves an empty file behind
+* **Storyboards follow the rate now** - sprite commands, loops, triggers, animation frame delays, samples, breaks and video offsets. A shared `.osb` still cannot be rescaled, and says so
+* **Files can be dropped straight onto the window**, not just onto the program icon
+* **Audio is encoded several files at a time** instead of one after another
+* Loose .mc files from different songs are named after the folder they came from, rather than after whichever chart happened to convert last
+* The rate list no longer counts 1x on the tab that cannot create it
+* Timing values keep more precision (`545.454545` rather than `545.455`)
 
 ### **vFinal-fork3**
 

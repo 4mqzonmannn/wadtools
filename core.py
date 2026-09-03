@@ -13,10 +13,12 @@ import re
 import bisect
 import zipfile
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from shutil import rmtree, which
 
-VERSION = 'Final-fork2'
-DATE = 'August 20th, 2026'
+VERSION = 'Final-fork4'
+DATE = 'September 3rd, 2026'
 
 MODE_KEY = 0            #Malody's mode id for Key (the only one osu!mania can hold)
 SUBDIVISIONS = 48       #Malody's effect grid: 48 steps per beat
@@ -43,6 +45,17 @@ def sanitize(name):
 
 def ratetag(rate):
     return f'{rate:g}'
+
+
+def number(value, integer=True):
+    """Format a number the way an .osu file needs it.
+
+    Never scientific notation: '%g' turns a timestamp past 999999 into '1.2e+06', which
+    osu! cannot read, and a ten minute map at 0.5x reaches that easily."""
+    if integer:
+        return str(int(round(value)))
+    text = f'{value:.6f}'.rstrip('0').rstrip('.')
+    return '0' if text in ('', '-', '-0') else text
 
 
 def findffmpeg():
@@ -88,6 +101,19 @@ def tempofilter(rate):
 
 #Keep ffmpeg from flashing a console window over the GUI on every transcode.
 NOWINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+#How to encode into each container we might have to write back into. Forcing libmp3lame
+#into a .ogg used to make ffmpeg fail, which silently left the rate difficulty playing
+#the original, unsped audio.
+ENCODERS = {
+    '.mp3': ['-c:a', 'libmp3lame', '-q:a', '2'],
+    '.ogg': ['-c:a', 'libvorbis', '-q:a', '6'],
+    '.oga': ['-c:a', 'libvorbis', '-q:a', '6'],
+    '.opus': ['-c:a', 'libopus', '-b:a', '192k'],
+    '.flac': ['-c:a', 'flac'],
+    '.wav': ['-c:a', 'pcm_s16le'],
+    '.m4a': ['-c:a', 'aac', '-b:a', '256k'],
+}
 
 
 class Skipped(Exception):
@@ -290,10 +316,11 @@ class Chart:
             #sooner and every red line ticks that much quicker. Green lines are relative to
             #the red line they sit under, so their SV value is left alone.
             for time, kind, value, sign in self.points:
+                when = number(time / rate, integer=False)
                 if kind:
-                    osu.write(f'{time/rate},{-100/value},{sign},1,0,0,0,0\n')
+                    osu.write(f'{when},{number(-100/value, integer=False)},{sign},1,0,0,0,0\n')
                 else:
-                    osu.write(f'{time/rate},{60000/(value*rate)},{sign},1,0,0,1,0\n')
+                    osu.write(f'{when},{number(60000/(value*rate), integer=False)},{sign},1,0,0,1,0\n')
 
             osu.write('\n\n[HitObjects]')
 
@@ -327,6 +354,7 @@ class Job:
         self.audiocache = {}
         self.tempfiles = []
         self.warnedffmpeg = False
+        self.lock = threading.Lock()  #transcodes run several at a time
 
     def audio_for(self, src, rate, keep=False):
         """Return the audio to pack for `rate`, transcoding to mp3 when needed.
@@ -342,25 +370,27 @@ class Job:
 
         stem = os.path.splitext(os.path.basename(src))[0]
         suffix = '' if rate == 1 else f' {ratetag(rate)}x'
-        ismp3 = os.path.splitext(src)[1].lower() == '.mp3'
-        ext = '.mp3' if self.opts.tomp3 else os.path.splitext(src)[1]
+        srcext = os.path.splitext(src)[1].lower()
+        #Stay in the source container when not converting to mp3, but only if we know how
+        #to encode into it. Anything exotic becomes an mp3 rather than a broken file.
+        ext = '.mp3' if (self.opts.tomp3 or srcext not in ENCODERS) else srcext
         out = os.path.join(os.path.dirname(src), f'{stem}{suffix}{ext}')
 
         key = os.path.normcase(os.path.abspath(out))
-        if key in self.audiocache:
-            return self.audiocache[key]
+        with self.lock:
+            if key in self.audiocache:
+                return self.audiocache[key]
 
-        if rate == 1 and (ismp3 or not self.opts.tomp3):
+        if rate == 1 and srcext == ext:
             #Nothing to do: right speed, right container. Re-encoding would only lose quality.
-            self.audiocache[key] = src
-            return src
+            return self._remember(key, src, keep=True)
 
         if not FFMPEG:
-            if not self.warnedffmpeg:
-                self.log('[!] ffmpeg was not found, so the audio is packed as it is.')
-                self.warnedffmpeg = True
-            self.audiocache[key] = src
-            return src
+            with self.lock:
+                if not self.warnedffmpeg:
+                    self.log('[!] ffmpeg was not found, so the audio is packed as it is.')
+                    self.warnedffmpeg = True
+            return self._remember(key, src, keep=True)
 
         cmd = [FFMPEG, '-y', '-loglevel', 'error', '-i', src]
         if rate != 1:
@@ -371,25 +401,51 @@ class Job:
                 #asetrate needs the real sample rate of the source, not an assumed one.
                 sr = samplerate(src)
                 cmd += ['-filter:a', f'asetrate={sr}*{rate:.6f},aresample={sr}']
-        cmd += ['-vn', '-c:a', 'libmp3lame', '-q:a', '2', out]
+        cmd += ['-vn'] + ENCODERS[ext] + [out]
 
         try:
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL,
                            stderr=subprocess.PIPE, creationflags=NOWINDOW)
         except Exception as e:
-            self.log(f'[!] Could not transcode {os.path.basename(src)} ({e}). Packing the original.')
-            self.audiocache[key] = src
-            return src
+            #A half written or empty file is worse than none: it would be packed and played.
+            try:
+                if os.path.isfile(out):
+                    os.remove(out)
+            except OSError:
+                pass
+            self.log(f'[!] Could not transcode {os.path.basename(src)} ({e}). Using the original.')
+            return self._remember(key, src, keep=True)
 
-        if not keep:
-            self.tempfiles.append(out)
-        self.audiocache[key] = out
         self.log(f'[O] Audio: {os.path.basename(out)}')
-        return out
+        return self._remember(key, out, keep)
 
-    def convert(self, path):
+    def _remember(self, key, path, keep):
+        with self.lock:
+            self.audiocache[key] = path
+            if not keep and path not in self.tempfiles:
+                self.tempfiles.append(path)
+        return path
+
+    def transcode(self, pairs, progress=None, cancelled=lambda: False):
+        """Prepare every (source, rate, keep) up front, several at a time.
+
+        ffmpeg is by far the slowest part of a run and each file is independent, so a
+        small pool keeps the machine busy instead of encoding one song at a time."""
+        pairs = list(dict.fromkeys(pairs))
+        if not pairs:
+            return
+        done = 0
+        workers = max(1, min(4, (os.cpu_count() or 2) - 1))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(lambda p: None if cancelled() else self.audio_for(*p), pairs):
+                done += 1
+                if progress:
+                    progress(done, len(pairs))
+
+    def convert(self, path, chart=None):
         """Convert one .mc into an .osu per rate. Returns a Mapset piece."""
-        chart = Chart(path)
+        if chart is None:
+            chart = Chart(path)
         if chart.early:
             self.log(f'[!] {chart.early} note(s) in {os.path.basename(path)} start before '
                      f'the audio does and were dropped.')
@@ -457,6 +513,25 @@ def walk(folder):
     for root, _, files in os.walk(folder):
         for f in files:
             yield os.path.join(root, f)
+
+
+def mapset_name(charts, files, log=lambda m: None):
+    """Name for a mapset built out of loose .mc files.
+
+    They all land in one mapset, so when they are difficulties of the same song the
+    answer is obvious. When they are different songs - which is what a hand-picked
+    pack looks like - naming the set after whichever chart happened to be converted
+    last is arbitrary, so fall back to the folder they came from."""
+    songs = {(c.artist, c.title) for c in charts}
+    if len(songs) == 1:
+        artist, title = songs.pop()
+        return f'{artist} - {title}'
+
+    folder = os.path.basename(os.path.dirname(os.path.abspath(files[0])))
+    name = folder or f'{charts[0].artist} - {charts[0].title}'
+    log(f'[!] Those {len(charts)} charts are {len(songs)} different songs but osu! takes '
+        f'them as one mapset. Naming it "{name}".')
+    return name
 
 
 # --------------------------------------------------------------------------------
@@ -547,8 +622,7 @@ def _scaled(text, rate, integer=True):
         value = float(text)
     except ValueError:
         return text
-    value /= rate
-    return str(int(round(value))) if integer else f'{value:g}'
+    return number(value / rate, integer)
 
 
 def rate_osu(path, rate, job, log=lambda m: None):
@@ -596,14 +670,27 @@ def rate_osu(path, rate, job, log=lambda m: None):
 
             elif name == 'Events':
                 parts = stored.split(',')
-                if parts[0] in ('2', 'Break') and len(parts) >= 3:
+                if stored[:1] in (' ', '_'):
+                    #A storyboard command belonging to the sprite above it.
+                    stored = _scale_storyboard(stored, rate)
+                    storyboard = True
+                elif parts[0] in ('2', 'Break') and len(parts) >= 3:
                     parts[1] = _scaled(parts[1], rate)
                     parts[2] = _scaled(parts[2], rate)
                     stored = ','.join(parts)
                 elif parts[0] in ('1', 'Video') and len(parts) >= 2:
                     parts[1] = _scaled(parts[1], rate)
                     stored = ','.join(parts)
-                elif parts[0] in ('Sprite', 'Animation', 'Sample') or stored[:1] in (' ', '_'):
+                elif parts[0] == 'Sample' and len(parts) >= 2:
+                    parts[1] = _scaled(parts[1], rate)
+                    stored = ','.join(parts)
+                    storyboard = True
+                elif parts[0] == 'Animation' and len(parts) >= 8:
+                    #The frame delay is a duration, so it has to shorten with everything else.
+                    parts[7] = _scaled(parts[7], rate)
+                    stored = ','.join(parts)
+                    storyboard = True
+                elif parts[0] == 'Sprite':
                     storyboard = True
 
             elif name == 'TimingPoints' and ',' in stored:
@@ -629,8 +716,13 @@ def rate_osu(path, rate, job, log=lambda m: None):
             out.append(stored)
 
     if storyboard:
-        log(f'[!] {os.path.basename(path)} has a storyboard, which is left at its original '
-            f'timing and will drift out of sync.')
+        log(f'[O] Storyboard in {os.path.basename(path)} rescaled with the chart.')
+
+    #An .osb is shared by every difficulty in the folder, so rescaling it would throw the
+    #original out of sync. It has to be left alone, and it will not follow the new speed.
+    if glob.glob(os.path.join(folder, '*.osb')):
+        log(f'[!] This mapset has an .osb storyboard, which is shared with the original '
+            f'difficulty and cannot be rescaled. It will drift out of sync.')
 
     target = os.path.join(folder, f'{sanitize(artist)} - {sanitize(title)} '
                                   f'({sanitize(creator)}) [{sanitize(version + suffix)}].osu')
@@ -638,6 +730,31 @@ def rate_osu(path, rate, job, log=lambda m: None):
         fp.write('\n'.join(out))
         fp.write('\n')
     return target
+
+
+#Storyboard commands whose second and third fields are a start and an end time. The
+#odd ones out are L (start, loop count) and T (trigger name, start, end).
+_SB_TIMED = set('FMSVRCP') | {'MX', 'MY'}
+
+
+def _scale_storyboard(stored, rate):
+    """Rescale the times in one storyboard line so the visuals follow the new speed."""
+    body = stored.lstrip(' _')
+    indent = stored[:len(stored) - len(body)]
+    parts = body.split(',')
+    cmd = parts[0].strip()
+
+    if cmd == 'L' and len(parts) >= 2:          #Loop: start time, then a loop count
+        parts[1] = _scaled(parts[1], rate)
+    elif cmd == 'T' and len(parts) >= 4:        #Trigger: name, start, end
+        parts[2] = _scaled(parts[2], rate)
+        parts[3] = _scaled(parts[3], rate)
+    elif cmd in _SB_TIMED and len(parts) >= 4:
+        parts[2] = _scaled(parts[2], rate)
+        parts[3] = _scaled(parts[3], rate)      #may be blank, which _scaled leaves alone
+    else:
+        return stored
+    return indent + ','.join(parts)
 
 
 def _positive(text):
@@ -656,8 +773,27 @@ def run_rates(paths, opts, log=print, progress=None, cancelled=lambda: False):
 
     job = Job(opts, log)
     created = []
-    total = len(paths) * len(rates) or 1
+
+    #Encode every rate of every song first so the pool can work on all of them at once.
+    wanted = []
+    for path in paths:
+        try:
+            audio = osu_field(read_osu(path), 'General', 'AudioFilename')
+        except OSError:
+            continue
+        if audio:
+            wanted += [(os.path.join(os.path.dirname(path), audio), rate, True) for rate in rates]
+
+    total = len(dict.fromkeys(wanted)) + len(paths) * len(rates)
     done = 0
+
+    def step(*_):
+        nonlocal done
+        done += 1
+        if progress:
+            progress(done, total)
+
+    job.transcode(wanted, progress=lambda d, t: step(), cancelled=cancelled)
 
     for path in paths:
         for rate in rates:
@@ -671,9 +807,7 @@ def run_rates(paths, opts, log=print, progress=None, cancelled=lambda: False):
             else:
                 created.append(made)
                 log(f'[O] Created: {os.path.basename(made)}')
-            done += 1
-            if progress:
-                progress(done, total)
+            step()
 
     #Nothing here is scratch: every file created has to stay for osu! to play it.
     job.tempfiles = []
@@ -720,41 +854,69 @@ def run(inputs, opts, outdir=None, log=print, progress=None, cancelled=lambda: F
         found = [f for f in walk(folder) if os.path.splitext(f)[1].lower() == '.mc']
         groups.append([os.path.basename(folder), found, folder])
 
-    total = sum(len(g[1]) for g in groups) or 1
-    done = 0
     job = Job(opts, log)
     created = []
 
+    #Read every chart first. Knowing all of them up front is what lets the audio be
+    #encoded in parallel instead of one song at a time in the middle of converting.
+    charts = {}
+    for gi, (_, files, _) in enumerate(groups):
+        for path in files:
+            if cancelled():
+                log('[X] Cancelled.')
+                return created
+            try:
+                charts[path] = (gi, Chart(path))
+            except Skipped as why:
+                log(f'[!] {os.path.basename(path)} {why}. Ignoring...')
+            except Exception as e:
+                log(f'[!] {os.path.basename(path)} could not be read ({e}). Ignoring...')
+
+    if not charts:
+        log('[X] None of those files held a Key difficulty.')
+        return created
+
+    wanted = []
+    for path, (_, chart) in charts.items():
+        if chart.audio:
+            src = os.path.join(os.path.dirname(path), chart.audio)
+            wanted += [(src, rate, False) for rate in opts.rates]
+
+    total = len(dict.fromkeys(wanted)) + len(charts)
+    done = 0
+
+    def step(*_):
+        nonlocal done
+        done += 1
+        if progress:
+            progress(done, total)
+
     try:
-        for name, files, folder in groups:
-            osus, extras, last = [], [], None
+        job.transcode(wanted, progress=lambda d, t: step(), cancelled=cancelled)
+
+        for gi, (name, files, folder) in enumerate(groups):
+            osus, extras, picked = [], [], []
             for path in files:
+                if path not in charts:
+                    continue
                 if cancelled():
                     log('[X] Cancelled.')
                     return created
-                try:
-                    chart, made, audios = job.convert(path)
-                except Skipped as why:
-                    log(f'[!] {os.path.basename(path)} {why}. Ignoring...')
-                    continue
-                except Exception as e:
-                    log(f'[!] {os.path.basename(path)} could not be read ({e}). Ignoring...')
-                    continue
-                finally:
-                    done += 1
-                    if progress:
-                        progress(done, total)
+                chart = charts[path][1]
+                _, made, audios = job.convert(path, chart)
+                step()
 
                 log(f'[O] Converted: {os.path.basename(path)}')
                 osus += made
                 extras += audios + chart.backgrounds + chart.samples
-                last = chart
+                picked.append(chart)
 
             if not osus:
                 continue
+            if name is None:
+                name = mapset_name(picked, files, log)
             if opts.compress:
-                created.append(build_osz(name or f'{last.artist} - {last.title}',
-                                         osus, extras, outdir, log))
+                created.append(build_osz(name, osus, extras, outdir, log))
             else:
                 created += [p for p, _ in osus]
 
