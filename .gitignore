@@ -7,3 +7,6 @@ settings.json
 *.lnk
 tests/__pycache__/
 release/
+
+#Backups of earlier builds
+*.bak

@@ -1,3 +1,6 @@
 # Only needed to run from source. The built convert.exe already bundles it.
 # Dropping onto the window is disabled if it is missing; everything else works.
 tkinterdnd2
+
+# Draws the window (rounded corners, beatmap backgrounds). Required for gui.py.
+pillow

@@ -18,8 +18,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from shutil import rmtree, which
 
-VERSION = 'Final-fork12'
-DATE = 'November 29th, 2026'
+VERSION = 'Final-fork16'
+DATE = 'December 23rd, 2026'
 
 MODE_KEY = 0            #Malody's mode id for Key (the only one osu!mania can hold)
 SUBDIVISIONS = 48       #Malody's effect grid: 48 steps per beat
@@ -764,8 +764,8 @@ class OsuMemory:
     The signature scan takes a moment, so its address is kept and only looked for again
     when it stops making sense (osu! restarted, or was updated)."""
 
-    #The bytes just past osu!'s current-beatmap pointer, as used by the osu! memory
-    #readers this borrows from. The pointer itself sits 0xC bytes before them.
+    #The bytes just past osu!'s current-beatmap pointer, which osu! memory readers such as
+    #tosu and gosumemory look for too. The pointer itself sits 0xC bytes before them.
     SIGNATURE = b'\xF8\x01\x74\x04\x83\x65'
     OFFSETS = {'artist': 0x18, 'title': 0x24, 'audio': 0x64, 'md5': 0x6C,
                'folder': 0x78, 'creator': 0x7C, 'file': 0x90, 'difficulty': 0xAC}
@@ -942,24 +942,8 @@ def osu_summary(path):
             osu_field(sections, 'General', 'AudioFilename'))
 
 
-def osu_bpm(sections):
-    """The main BPM of a parsed .osu (see main_bpm), or None when it has no red line."""
-    reds = []
-    for name, lines in sections:
-        if name != 'TimingPoints':
-            continue
-        for stored in lines:
-            parts = stored.split(',')
-            if len(parts) < 2:
-                continue
-            try:
-                time, length = float(parts[0]), float(parts[1])
-            except ValueError:
-                continue
-            uninherited = parts[6].strip() != '0' if len(parts) > 6 else length > 0
-            if uninherited and length > 0:
-                reds.append((time, 60000 / length))
-
+def osu_end(sections):
+    """When the last hit object of a parsed .osu ends, in ms, or None without any."""
     last = None
     for name, lines in sections:
         if name != 'HitObjects':
@@ -978,7 +962,77 @@ def osu_bpm(sections):
             except ValueError:
                 continue
             last = end if last is None else max(last, end)
-    return main_bpm(reds, last)
+    return last
+
+
+def osu_bpm(sections):
+    """The main BPM of a parsed .osu (see main_bpm), or None when it has no red line."""
+    reds = []
+    for name, lines in sections:
+        if name != 'TimingPoints':
+            continue
+        for stored in lines:
+            parts = stored.split(',')
+            if len(parts) < 2:
+                continue
+            try:
+                time, length = float(parts[0]), float(parts[1])
+            except ValueError:
+                continue
+            uninherited = parts[6].strip() != '0' if len(parts) > 6 else length > 0
+            if uninherited and length > 0:
+                reds.append((time, 60000 / length))
+
+    return main_bpm(reds, osu_end(sections))
+
+
+MODES = {'0': 'osu!', '1': 'taiko', '2': 'catch'}
+
+
+def osu_info(path):
+    """Everything worth showing about a difficulty, from a single read of the file."""
+    sections = read_osu(path)
+    keys = osu_field(sections, 'Difficulty', 'CircleSize')
+    mode = osu_field(sections, 'General', 'Mode', '0')
+    try:
+        kind = f'{float(keys):g}K' if mode == '3' else MODES.get(mode, '')
+    except ValueError:
+        kind = ''
+    return {'title': osu_field(sections, 'Metadata', 'Title'),
+            'artist': osu_field(sections, 'Metadata', 'Artist'),
+            'creator': osu_field(sections, 'Metadata', 'Creator'),
+            'version': osu_field(sections, 'Metadata', 'Version') or os.path.basename(path),
+            'kind': kind,
+            'bpm': osu_bpm(sections),
+            'length': osu_end(sections),
+            'made': any(l.startswith(MARKER) for name, lines in sections if name is None
+                        for l in lines)}
+
+
+_BACKGROUND = re.compile(r'\s*0\s*,[^,]*,\s*"?([^",]+)')
+
+
+def osu_background(path):
+    """Full path of the picture a difficulty shows, or '' when it has none.
+
+    Stops at the end of [Events], so asking for a whole list of mapsets stays cheap."""
+    inside = False
+    try:
+        with open(path, encoding='utf-8-sig', errors='replace') as fp:
+            for stored in fp:
+                stored = stored.strip()
+                if stored.startswith('['):
+                    if inside:
+                        break
+                    inside = stored == '[Events]'
+                elif inside:
+                    found = _BACKGROUND.match(stored)
+                    if found:
+                        full = os.path.join(os.path.dirname(path), found.group(1).strip())
+                        return full if os.path.isfile(full) else ''
+    except OSError:
+        pass
+    return ''
 
 
 def osu_targets(path, opts, log=lambda m: None):

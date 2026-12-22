@@ -1,13 +1,12 @@
 """Build convert.exe and wrap it into a zip to hand to someone.
 
-    python release.py                 build and zip
-    python release.py --with-ffmpeg   also put an ffmpeg.exe in the zip
+    python release.py             build and zip
+    python release.py --notices   only bring THIRD-PARTY-NOTICES.txt up to date
 
-ffmpeg is not included by default: the usual Windows builds are around 200 MB each,
-which dwarfs the program. Pass --with-ffmpeg to bundle whichever one is on this machine
-so the person receiving it does not have to fetch anything.
-"""
+ffmpeg is not included: the usual Windows builds are GPL, which asks more of whoever passes
+them on than a link does. The README says where to get it."""
 
+import importlib.metadata
 import os
 import shutil
 import subprocess
@@ -22,6 +21,7 @@ NAME = 'convert'
 ENTRY = 'gui.py'
 ICON = os.path.join(HERE, 'favicon.ico')
 OUT = os.path.join(HERE, 'release')
+NOTICES = os.path.join(HERE, 'THIRD-PARTY-NOTICES.txt')
 
 
 def run(*args):
@@ -36,7 +36,18 @@ def build():
         '--onefile', '--windowed', '--clean', '--noconfirm',
         '--icon', ICON,
         '--add-data', f'{ICON};.',
+        '--add-data', f'{os.path.join(HERE, "analysis", "bundle.js")};analysis',
+        '--add-binary', f'{os.path.join(HERE, "analysis", "quickjs.dll")};analysis',
         '--collect-all', 'tkinterdnd2',
+        #Pillow drags these in when they are installed; nothing here uses them, and they
+        #more than double the size of the program.
+        '--exclude-module', 'numpy',
+        '--exclude-module', 'PIL._avif',
+        '--exclude-module', 'PIL._imagingft',
+        #Nothing here goes online, so OpenSSL would only be 2 MB and a licence to carry.
+        '--exclude-module', 'ssl',
+        '--exclude-module', '_ssl',
+        '--exclude-module', '_hashlib',
         '--name', NAME,
         '--distpath', os.path.join(HERE, 'dist'),
         '--workpath', os.path.join(HERE, 'build'),
@@ -54,36 +65,58 @@ def test():
         sys.exit('tests failed, not building a release')
 
 
-def package(exe, ffmpeg=None):
-    os.makedirs(OUT, exist_ok=True)
-    suffix = '-with-ffmpeg' if ffmpeg else ''
-    target = os.path.join(OUT, f'malody2osu-{core.VERSION}{suffix}.zip')
+def notices():
+    """Everything the exe holds that is not ours, with the terms it comes under."""
+    site = lambda name: str(next(f.locate() for f in importlib.metadata.files(name)
+                                 if os.path.basename(str(f)) == 'LICENSE'))
+    ours = lambda name: os.path.join(HERE, 'analysis', f'LICENSE-{name}.txt')
+    parts = (
+        ('malody2osu, the original program', 'https://github.com/Jakads/malody2osu', os.path.join(HERE, 'LICENSE')),
+        ("osu! (star rating calculation, colours)", 'https://github.com/ppy/osu', ours('osu')),
+        ('ManiaMapAnalyser (pattern analysis)', 'https://github.com/LeoBlackMT/osumania_map_analyser', ours('ManiaMapAnalyser')),
+        ('YAVSRG prelude (what that pattern analysis comes from)', 'https://github.com/YAVSRG/YAVSRG', ours('YAVSRG-prelude')),
+        ('QuickJS', 'https://bellard.org/quickjs/', ours('QuickJS')),
+        ('tkinterdnd2', 'https://github.com/Eliav2/tkinterdnd2', site('tkinterdnd2')),
+        ('tkdnd', 'https://github.com/petasis/tkdnd', os.path.join(HERE, 'licenses', 'tkdnd.txt')),
+        ('Pillow, and the libraries inside it', 'https://python-pillow.github.io', site('pillow')),
+        ('Python, with libffi, bzip2 and the Microsoft runtime', 'https://www.python.org',
+         os.path.join(sys.base_prefix, 'LICENSE.txt')),
+        ('Tcl/Tk', 'https://www.tcl-lang.org', os.path.join(sys.base_prefix, 'tcl', 'tk8.6', 'license.terms')),
+        ("PyInstaller's starter, which its exception lets any program carry", 'https://pyinstaller.org',
+         str(next(f.locate() for f in importlib.metadata.files('pyinstaller') if str(f).endswith('COPYING.txt')))),
+    )
+    out = ['This program contains the following. Each comes under its own terms, given below.', '']
+    out += [f'  * {name}\n    {link}' for name, link, _ in parts]
+    for name, link, path in parts:
+        with open(path, encoding='utf-8-sig', errors='replace') as fp:
+            text = fp.read().strip()
+        if name.startswith('PyInstaller'):
+            #The whole GPL is for PyInstaller itself; what matters here is the exception.
+            text = text[:text.index('About the PyInstaller Development Team')].strip()
+        out += ['', '=' * 78, name, link, '=' * 78, '', text]
+    with open(NOTICES, 'w', encoding='utf-8', newline='\n') as fp:
+        fp.write('\n'.join(out) + '\n')
 
+
+def package(exe):
+    os.makedirs(OUT, exist_ok=True)
+    target = os.path.join(OUT, f'malody2osu-{core.VERSION}.zip')
     with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as zf:
         zf.write(exe, 'convert.exe')
-        #The upstream project is MIT, so its notice travels with anything built from it.
         zf.write(os.path.join(HERE, 'LICENSE'), 'LICENSE')
-        if ffmpeg:
-            #ffprobe is deliberately left out. It is another 200 MB and is only consulted
-            #for the nightcore pitch shift, which falls back to 44100 Hz without it.
-            zf.write(ffmpeg, 'ffmpeg.exe')
-
+        zf.write(NOTICES, os.path.basename(NOTICES))
     return target
 
 
 def main():
+    notices()
+    if '--notices' in sys.argv:
+        return
     test()
     print('building')
     exe = build()
 
-    ffmpeg = None
-    if '--with-ffmpeg' in sys.argv:
-        ffmpeg = core.findffmpeg()
-        if not ffmpeg:
-            sys.exit('--with-ffmpeg was asked for, but no ffmpeg could be found')
-        print(f'bundling {ffmpeg}')
-
-    zipped = package(exe, ffmpeg)
+    zipped = package(exe)
     shutil.copy(exe, os.path.join(HERE, 'convert.exe'))
     for junk in ('build', 'dist'):
         shutil.rmtree(os.path.join(HERE, junk), ignore_errors=True)
