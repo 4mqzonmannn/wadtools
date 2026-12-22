@@ -58,6 +58,19 @@ range at once; press a selected cell and drag to clear a range. Slower and faste
 the original are coloured apart, and 1.00x is not in the strip at all because the
 original speed is always there already.
 
+### BPMs
+
+Switch **Make them by** to **BPM** to aim each difficulty at a BPM instead of a speed:
+pick a range (**From 160 to 240 every 10**) and/or type single BPMs into **Also**.
+Every difficulty gets its own rate, worked out from the BPM it spends the longest at,
+the same one osu! shows — so a 180bpm map and a 220bpm map dropped in together both
+come out at exactly 200bpm. On the *Rate an existing beatmap* tab the rates each
+picked difficulty will get are shown before you press Convert.
+
+BPM difficulties are named `Normal 200bpm`. A BPM the chart is already at is skipped,
+and so is one that would need a rate outside 0.1x~5x. In the console version, type
+`200bpm` next to (or instead of) the rates.
+
 Your rates and options are saved to `%LOCALAPPDATA%\malody2osu\settings.json`, so the
 next conversion at the same rates is just "add files, press Convert".
 
@@ -103,6 +116,10 @@ This might cause some unexpected and possibly disappointing consequences, such a
 * Rate difficulties only rescale time. HP and OD are left at the values the original chart converted to.
 
 ## Changelog
+
+### **Unreleased**
+
+* **Rate difficulties by BPM.** Pick target BPMs (a range, single values, or both) and each difficulty is sped up or slowed down to land on them, measured from its own main BPM. Works for Malody charts, .osz files and the Songs folder alike, and the cleanup tab finds them like any other rate difficulty
 
 ### **vFinal-fork12**
 

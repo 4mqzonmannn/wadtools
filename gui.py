@@ -314,6 +314,8 @@ class App(ttk.Frame):
         bar = ttk.Scrollbar(right, orient='vertical', command=self.diffs.yview)
         bar.grid(row=0, column=1, sticky='ns')
         self.diffs.configure(yscrollcommand=bar.set)
+        #In BPM mode the summary shows what each picked difficulty will be sped up by.
+        self.diffs.bind('<<ListboxSelect>>', lambda _: self.refresh_rates())
 
         live = ttk.Frame(box)
         live.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(6, 0))
@@ -473,6 +475,7 @@ class App(ttk.Frame):
                 self.diffs.selection_clear(0, 'end')
                 self.diffs.selection_set(i)
                 self.diffs.see(i)
+                self.refresh_rates()
                 return True
 
         if not quiet:
@@ -529,10 +532,13 @@ class App(ttk.Frame):
             if path in diffs:
                 self.diffs.selection_set(i)
                 self.diffs.see(i)
+        self.refresh_rates()
 
     def load_mapsets(self):
         folder = self.songsdir.get().strip()
         self.allmapsets = []
+        if hasattr(self, 'bpmcache'):
+            self.bpmcache.clear()      #a difficulty may have been edited since
         if os.path.isdir(folder):
             try:
                 self.allmapsets = sorted((e.name for e in os.scandir(folder) if e.is_dir()),
@@ -563,11 +569,29 @@ class App(ttk.Frame):
             version, _ = core.osu_summary(path)
             self.diffs.insert('end', version)
             self.diffpaths.append(path)
+        self.refresh_rates()
 
     def _build_rates(self):
         box = ttk.LabelFrame(self, text='Rate difficulties', padding=8)
         box.grid(row=1, column=0, sticky='ew', pady=(0, 8))
         box.columnconfigure(0, weight=1)
+
+        modes = ttk.Frame(box)
+        modes.grid(row=0, column=0, sticky='w', pady=(0, 6))
+        self.ratemode = tk.StringVar(value=self.saved.get('ratemode', 'speed'))
+        ttk.Label(modes, text='Make them by:').grid(row=0, column=0, padx=(0, 8))
+        ttk.Radiobutton(modes, text='Speed (1.1x, 1.2x…)', value='speed', variable=self.ratemode,
+                        command=self.show_ratemode).grid(row=0, column=1, padx=(0, 12))
+        ttk.Radiobutton(modes, text='BPM (180, 190, 200…)', value='bpm', variable=self.ratemode,
+                        command=self.show_ratemode).grid(row=0, column=2)
+
+        #Speed and BPM share the spot below the switch; only one is shown at a time.
+        self.speedbox = ttk.Frame(box)
+        self.speedbox.grid(row=1, column=0, sticky='ew')
+        self.bpmbox = ttk.Frame(box)
+        self.bpmbox.grid(row=1, column=0, sticky='ew')
+        self._build_bpms(self.bpmbox)
+        box = self.speedbox
 
         ttk.Label(box, text='Drag across the rates you want. 1.00x is always converted, '
                             'so it is not in the list.',
@@ -592,8 +616,57 @@ class App(ttk.Frame):
         self.custom.bind('<KeyRelease>', lambda _: self.refresh_rates())
         ttk.Label(row, text='rates outside 0.5–2.0, e.g. 2.5', foreground='#666').grid(row=0, column=5, padx=(6, 0))
 
-        self.summary = ttk.Label(box, text='', foreground='#0a6', wraplength=660, justify='left')
-        self.summary.grid(row=3, column=0, sticky='w', pady=(8, 0))
+        self.summary = ttk.Label(box.master, text='', foreground='#0a6', wraplength=700, justify='left')
+        self.summary.grid(row=2, column=0, sticky='w', pady=(8, 0))
+        self.show_ratemode()
+
+    #Enough for any sensible range; past this a typo (step 1 over 30-999) would queue
+    #up hundreds of audio encodes.
+    MAX_BPMS = 60
+
+    def _build_bpms(self, box):
+        ttk.Label(box, text='Each difficulty is sped up or slowed down to land on these BPMs, '
+                            'measured from the BPM it spends the longest at.',
+                  foreground='#666').grid(row=0, column=0, sticky='w', pady=(0, 6))
+
+        row = ttk.Frame(box)
+        row.grid(row=1, column=0, sticky='w')
+        self.bpm_from = tk.StringVar(value=str(self.saved.get('bpm_from', 160)))
+        self.bpm_to = tk.StringVar(value=str(self.saved.get('bpm_to', 240)))
+        self.bpm_step = tk.StringVar(value=str(self.saved.get('bpm_step', 10)))
+        self.bpm_range = tk.BooleanVar(value=self.saved.get('bpm_range', True))
+        ttk.Checkbutton(row, text='From', variable=self.bpm_range,
+                        command=self.refresh_rates).grid(row=0, column=0, padx=(0, 4))
+        for col, (label, var, low, high, inc) in enumerate((
+                (None, self.bpm_from, 1, 999, 5),
+                ('to', self.bpm_to, 1, 999, 5),
+                ('every', self.bpm_step, 1, 100, 1))):
+            if label:
+                ttk.Label(row, text=label).grid(row=0, column=col * 2, padx=(10, 4))
+            ttk.Spinbox(row, from_=low, to=high, increment=inc, width=6,
+                        textvariable=var).grid(row=0, column=col * 2 + 1)
+            var.trace_add('write', lambda *_: self.refresh_rates())
+        ttk.Label(row, text='bpm').grid(row=0, column=6, padx=(4, 0))
+
+        row = ttk.Frame(box)
+        row.grid(row=2, column=0, sticky='w', pady=(8, 0))
+        ttk.Label(row, text='Also:').grid(row=0, column=1, padx=(0, 4))
+        self.bpm_custom = ttk.Entry(row, width=18)
+        self.bpm_custom.grid(row=0, column=2)
+        self.bpm_custom.insert(0, ', '.join(core.ratetag(b) for b in self.saved.get('bpm_custom', [])))
+        self.bpm_custom.bind('<KeyRelease>', lambda _: self.refresh_rates())
+        ttk.Label(row, text='single BPMs, e.g. 175, 222', foreground='#666').grid(row=0, column=3, padx=(6, 0))
+
+        self.bpmcache = {}
+
+    def show_ratemode(self):
+        if self.ratemode.get() == 'bpm':
+            self.speedbox.grid_remove()
+            self.bpmbox.grid()
+        else:
+            self.bpmbox.grid_remove()
+            self.speedbox.grid()
+        self.refresh_rates()
 
     @staticmethod
     def span(low, high):
@@ -773,7 +846,83 @@ class App(ttk.Frame):
     def chosen_rates(self):
         return sorted(set(self.strip.get()) | set(self.custom_rates()))
 
+    def bpm_custom_values(self):
+        found = []
+        for token in self.bpm_custom.get().replace(',', ' ').split():
+            try:
+                b = round(float(token.lower().removesuffix('bpm')), 3)
+            except ValueError:
+                continue
+            if 1 <= b <= 999:
+                found.append(b)
+        return found
+
+    def chosen_bpms(self):
+        """The target BPMs picked, and whether the range had to be cut short."""
+        found, cut = set(), False
+        if self.bpm_range.get():
+            try:
+                low, high, step = (float(v.get()) for v in (self.bpm_from, self.bpm_to, self.bpm_step))
+            except ValueError:
+                low = high = step = 0
+            if low > 0 and high > 0 and step > 0:
+                low, high = sorted((low, high))
+                count = int((high - low) / step + 1e-9) + 1
+                cut = count > self.MAX_BPMS
+                found |= {round(low + n * step, 3) for n in range(min(count, self.MAX_BPMS))}
+        found |= set(self.bpm_custom_values())
+        return sorted(found), cut
+
+    def options(self):
+        """Options for the rates or BPMs picked, without the per-run settings."""
+        if self.ratemode.get() == 'bpm':
+            return core.Options(bpms=self.chosen_bpms()[0])
+        return core.Options(rates=self.chosen_rates())
+
+    def base_bpm(self, path):
+        """Main BPM of a difficulty in the Songs list, remembered so a click stays quick."""
+        if path not in self.bpmcache:
+            try:
+                self.bpmcache[path] = core.osu_bpm(core.read_osu(path))
+            except OSError:
+                self.bpmcache[path] = None
+        return self.bpmcache[path]
+
+    def refresh_bpms(self):
+        bpms, cut = self.chosen_bpms()
+        if not bpms:
+            self.summary.configure(text='No BPMs picked yet.')
+            return
+        text = f'{len(bpms)} BPMs: ' + ', '.join(core.ratetag(b) for b in bpms)
+        if cut:
+            text += f'  (the range stops after {self.MAX_BPMS}; widen the step)'
+
+        picked = [self.diffpaths[n] for n in self.diffs.curselection()] \
+            if self.tabs.index('current') == 1 else []
+        if not picked:
+            text += '\nEach chart gets its own rates, worked out from its BPM when it is converted.'
+        opts = core.Options(bpms=bpms)
+        for path in picked[:3]:
+            base = self.base_bpm(path)
+            name = core.osu_summary(path)[0]
+            if not base:
+                text += f'\n[{name}] has no BPM to measure from.'
+                continue
+            made = [t for t in opts.targets(base) if t[0] != 1.0]
+            text += (f'\n[{name}] {core.ratetag(round(base, 2))}bpm → '
+                     + ', '.join(f'{core.ratetag(b)} ({r:.2f}x)' for r, _, b in made))
+            if len(made) < len(bpms):
+                text += f'  ({len(bpms) - len(made)} skipped)'
+        if len(picked) > 3:
+            text += f'\n…and {len(picked) - 3} more difficulties.'
+        self.summary.configure(text=text)
+
     def refresh_rates(self, *_):
+        if getattr(self, 'summary', None) is None:
+            return      #still building the window
+        if self.ratemode.get() == 'bpm':
+            self.refresh_bpms()
+            return
         rates = core.Options(rates=self.chosen_rates()).rates
         #Rating a beatmap that is already in the Songs folder never re-creates the
         #original, so counting 1x there would promise a difficulty that is not made.
@@ -835,10 +984,11 @@ class App(ttk.Frame):
                                     'Pick a mapset and then the difficulties you want rate '
                                     'versions of.')
                 return
-            if not self.chosen_rates():
-                messagebox.showinfo('No rates', 'Pick at least one rate.\n\nThe original speed '
-                                                'is already in your Songs folder, so there is '
-                                                'nothing to make without one.')
+            if not self.options().wants_more():
+                what = 'BPM' if self.ratemode.get() == 'bpm' else 'rate'
+                messagebox.showinfo(f'No {what}s', f'Pick at least one {what}.\n\nThe original '
+                                                   'speed is already in your Songs folder, so '
+                                                   'there is nothing to make without one.')
                 return
         else:
             inputs = list(self.files.get(0, 'end'))
@@ -846,15 +996,21 @@ class App(ttk.Frame):
                 messagebox.showinfo('Nothing to convert', 'Add some .mc, .mcz, .zip or .osz files first.')
                 return
 
-        opts = core.Options(rates=self.chosen_rates(),
-                            keeppitch=self.keeppitch.get(),
-                            tomp3=self.tomp3.get(),
-                            compress=self.compress.get(),
-                            tags=self.tags.get().strip())
+        opts = self.options()
+        opts.keeppitch = self.keeppitch.get()
+        opts.tomp3 = self.tomp3.get()
+        opts.compress = self.compress.get()
+        opts.tags = self.tags.get().strip()
         outdir = self.outdir.get().strip() or None
 
         save_settings({'rates': self.strip.get(),
                        'custom': self.custom_rates(),
+                       'ratemode': self.ratemode.get(),
+                       'bpm_range': self.bpm_range.get(),
+                       'bpm_from': self.bpm_from.get().strip(),
+                       'bpm_to': self.bpm_to.get().strip(),
+                       'bpm_step': self.bpm_step.get().strip(),
+                       'bpm_custom': self.bpm_custom_values(),
                        'keeppitch': self.keeppitch.get(),
                        'tomp3': self.tomp3.get(),
                        'compress': self.compress.get(),
@@ -871,7 +1027,7 @@ class App(ttk.Frame):
         self.stop.clear()
         self.button.configure(text='Stop')
 
-        if len(opts.rates) > 1 and not core.FFMPEG:
+        if opts.wants_more() and not core.FFMPEG:
             self.log('[!] Without ffmpeg the rate difficulties will run against the original, '
                      'unsped audio.')
 

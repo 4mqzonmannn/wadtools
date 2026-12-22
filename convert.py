@@ -32,11 +32,19 @@ try:
         sys.exit()
 
     #Rate difficulties. Asking once up front keeps the rest of the run unattended.
-    rates = []
+    rates, bpms = [], []
     print('(i) Rate difficulties: type the rates you want alongside the original,')
-    print('(i) e.g. "1.1 1.2 1.3". Press Enter for the original speed only.')
+    print('(i) e.g. "1.1 1.2 1.3", or target BPMs, e.g. "180bpm 200bpm".')
+    print('(i) Press Enter for the original speed only.')
     try:
         for token in input('  > ').replace(',', ' ').split():
+            if token.lower().endswith('bpm'):
+                b = round(float(token[:-3]), 3)
+                if not 1 <= b <= 999:
+                    print(f'[!] {b}bpm is out of the 1~999 range. Skipping it.')
+                else:
+                    bpms.append(b)
+                continue
             r = round(float(token.lower().rstrip('x')), 4)
             if not 0.1 <= r <= 5:
                 print(f'[!] {r}x is out of the 0.1x~5x range. Skipping it.')
@@ -44,11 +52,14 @@ try:
                 rates.append(r)
     except (ValueError, EOFError, KeyboardInterrupt):
         print('[!] Those rates could not be read. Using the original speed only.')
-        rates = []
+        rates, bpms = [], []
 
-    opts = core.Options(rates=rates)
-    if len(opts.rates) > 1:
-        print(f'(i) Rates: {", ".join(f"{core.ratetag(r)}x" for r in opts.rates)}')
+    opts = core.Options(rates=rates, bpms=bpms)
+    if opts.wants_more():
+        if len(opts.rates) > 1:
+            print(f'(i) Rates: {", ".join(f"{core.ratetag(r)}x" for r in opts.rates)}')
+        if opts.bpms:
+            print(f'(i) BPMs: {", ".join(f"{core.ratetag(b)}bpm" for b in opts.bpms)}')
         if not core.FFMPEG:
             print('[!] ffmpeg was not found, so the audio cannot be sped up.')
             print('[!] Put ffmpeg.exe next to this program, or the rate maps will run')

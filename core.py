@@ -88,13 +88,47 @@ def fit_path(folder, head, tail, ext):
 MARKER = '//malody2osu'
 
 
-def marker_line(rate, source=''):
-    return f'{MARKER} rate={ratetag(rate)}x source={source}'
+def marker_line(rate, source='', bpm=None):
+    line = f'{MARKER} rate={ratetag(rate)}x source={source}'
+    return f'{line} bpm={ratetag(bpm)}' if bpm else line
 
 
 #Difficulty names this program produces end in " 1.2x". Used to recognise older rate
-#difficulties, made before the marker existed.
+#difficulties, made before the marker existed. Names ending in " 200bpm" are not guessed
+#at: BPM targets came after the marker, so every one of them is stamped, and a mapper's
+#own "4K 180bpm" difficulty must never be mistaken for one.
 RATE_SUFFIX = re.compile(r'\s(\d+(?:\.\d+)?)x$')
+MARKER_RATE = re.compile(r'\brate=(\d+(?:\.\d+)?)x')
+
+#A BPM target becomes a rate per chart, and the same bounds as a typed rate apply to it.
+RATE_LIMITS = (0.1, 5.0)
+
+
+def main_bpm(reds, end=None):
+    """The BPM a chart spends the longest at, which is the one osu! shows for it.
+
+    `reds` is [(time, bpm)] for every red line, `end` the time of the last hit object.
+    The first BPM wins ties, and with nothing to measure the first BPM is the answer."""
+    reds = sorted((t, b) for t, b in reds if b and b > 0)
+    if not reds:
+        return None
+    if end is None or end <= reds[0][0]:
+        return reds[0][1]
+    spent = {}
+    for n, (time, bpm) in enumerate(reds):
+        if time >= end:
+            break
+        until = min(reds[n + 1][0], end) if n + 1 < len(reds) else end
+        key = round(bpm, 3)
+        spent[key] = spent.get(key, 0) + max(0, until - time)
+    if not spent:
+        return reds[0][1]
+    best = max(spent.values())
+    #First in chart order among the longest, so a tie does not depend on dict ordering.
+    for _, bpm in reds:
+        if spent.get(round(bpm, 3)) == best:
+            return bpm
+    return reds[0][1]
 
 
 def number(value, integer=True):
@@ -212,12 +246,46 @@ class Skipped(Exception):
 
 
 class Options:
-    def __init__(self, rates=None, keeppitch=True, tomp3=True, compress=True, tags=''):
+    def __init__(self, rates=None, keeppitch=True, tomp3=True, compress=True, tags='',
+                 bpms=None):
         self.rates = sorted({round(float(r), 4) for r in (rates or [])} | {1.0})
+        #Target BPMs. Each becomes a different rate per chart, worked out from the BPM
+        #that chart spends the longest at (see targets()).
+        self.bpms = sorted({round(float(b), 3) for b in (bpms or []) if float(b) > 0})
         self.keeppitch = keeppitch   #False gives a nightcore style pitch shift
         self.tomp3 = tomp3           #convert the audio to mp3 even at 1.0x
         self.compress = compress     #pack the results into .osz
         self.tags = tags             #written into the Tags field; empty leaves it blank
+
+    def wants_more(self):
+        """Is anything besides the original speed asked for?"""
+        return len(self.rates) > 1 or bool(self.bpms)
+
+    def targets(self, base=None, log=lambda m: None, name=''):
+        """Every difficulty to make of one chart, as [(rate, suffix, bpm)].
+
+        The original comes first, as (1.0, '', None). A rate is named " 1.2x"; a target
+        BPM is named " 200bpm" and its rate is that BPM over `base`, the chart's main BPM.
+        A BPM the chart is already at, or one that would need a rate outside RATE_LIMITS,
+        is skipped and said so."""
+        found = [(r, '' if r == 1 else f' {ratetag(r)}x', None) for r in self.rates]
+        if not self.bpms:
+            return found
+        what = f'{name} ' if name else ''
+        if not base or base <= 0:
+            log(f'[!] {what}has no BPM to measure from, so the BPM targets are skipped.')
+            return found
+        low, high = RATE_LIMITS
+        for bpm in self.bpms:
+            rate = round(bpm / base, 6)
+            if abs(rate - 1) < 1e-6:
+                log(f'[!] {what}is already {ratetag(bpm)}bpm. Skipping that one.')
+            elif not low <= rate <= high:
+                log(f'[!] {what}is {ratetag(round(base, 3))}bpm, so {ratetag(bpm)}bpm would '
+                    f'need {ratetag(rate)}x, outside {low:g}x~{high:g}x. Skipping that one.')
+            else:
+                found.append((rate, f' {ratetag(bpm)}bpm', bpm))
+        return found
 
 
 class Chart:
@@ -345,21 +413,29 @@ class Chart:
                 tail = '{0}:{1}'.format(n.get('vol', 100), n['sound'].replace('"', ''))
             self.objects.append((n['column'], start, end, tail))
 
-    def diffname(self, rate):
-        suffix = '' if rate == 1 else f' {ratetag(rate)}x'
+        last = max((max(s, e or s) for _, s, e, _ in self.objects), default=None)
+        self.bpm = main_bpm([(p[0], p[2]) for p in self.points if p[1] == 0], last)
+
+    def diffname(self, rate, suffix=None):
+        if suffix is None:
+            suffix = '' if rate == 1 else f' {ratetag(rate)}x'
         return f'{sanitize(self.artist)} - {sanitize(self.title)} ' \
                f'({sanitize(self.creator)}) [{sanitize(self.version + suffix)}].osu'
 
-    def write(self, target, rate, audio, tags='', log=lambda m: None):
-        """Write this chart to `target` as an .osu playing `rate` times faster."""
+    def write(self, target, rate, audio, tags='', log=lambda m: None, suffix=None, bpm=None):
+        """Write this chart to `target` as an .osu playing `rate` times faster.
+
+        `suffix` names the difficulty (" 1.2x" when left out); `bpm` is the target BPM
+        it was made for, if it was made for one."""
         col = lambda column: int(512 * (2 * column + 1) / (2 * self.keys))
-        suffix = '' if rate == 1 else f' {ratetag(rate)}x'
+        if suffix is None:
+            suffix = '' if rate == 1 else f' {ratetag(rate)}x'
         preview = int(self.preview / rate) if self.preview >= 0 else self.preview
 
         with open(target, mode='w', encoding='utf-8') as osu:
             osu.write('\n'.join([
                 'osu file format v14',
-                *([marker_line(rate, os.path.basename(self.path))] if rate != 1 else []),
+                *([marker_line(rate, os.path.basename(self.path), bpm)] if rate != 1 else []),
                 '',
                 '[General]',
                 f'AudioFilename: {audio}',
@@ -535,23 +611,26 @@ class Job:
                 if progress:
                     progress(done, len(pairs))
 
-    def convert(self, path, chart=None):
-        """Convert one .mc into an .osu per rate. Returns a Mapset piece."""
+    def convert(self, path, chart=None, targets=None):
+        """Convert one .mc into an .osu per target. Returns a Mapset piece.
+
+        `targets` is what Options.targets() gave for this chart; left out, it is asked for."""
         if chart is None:
             chart = Chart(path)
+        if targets is None:
+            targets = self.opts.targets(chart.bpm, self.log, os.path.basename(path))
         if chart.early:
             self.log(f'[!] {chart.early} note(s) in {os.path.basename(path)} start before '
                      f'the audio does and were dropped.')
 
         source = os.path.join(os.path.dirname(path), chart.audio) if chart.audio else ''
         osus, audios = [], []
-        for rate in self.opts.rates:
-            suffix = '' if rate == 1 else f' {ratetag(rate)}x'
+        for rate, suffix, bpm in targets:
             target = f'{os.path.splitext(path)[0]}{suffix}.osu'
             audio = self.audio_for(source, rate) if source else ''
             chart.write(target, rate, os.path.basename(audio) if audio else '',
-                        self.opts.tags, self.log)
-            osus.append((target, chart.diffname(rate)))
+                        self.opts.tags, self.log, suffix=suffix, bpm=bpm)
+            osus.append((target, chart.diffname(rate, suffix)))
             if audio:
                 audios.append(audio)
 
@@ -863,6 +942,59 @@ def osu_summary(path):
             osu_field(sections, 'General', 'AudioFilename'))
 
 
+def osu_bpm(sections):
+    """The main BPM of a parsed .osu (see main_bpm), or None when it has no red line."""
+    reds = []
+    for name, lines in sections:
+        if name != 'TimingPoints':
+            continue
+        for stored in lines:
+            parts = stored.split(',')
+            if len(parts) < 2:
+                continue
+            try:
+                time, length = float(parts[0]), float(parts[1])
+            except ValueError:
+                continue
+            uninherited = parts[6].strip() != '0' if len(parts) > 6 else length > 0
+            if uninherited and length > 0:
+                reds.append((time, 60000 / length))
+
+    last = None
+    for name, lines in sections:
+        if name != 'HitObjects':
+            continue
+        for stored in lines:
+            parts = stored.split(',')
+            if len(parts) < 4:
+                continue
+            try:
+                end = float(parts[2])
+                kind = int(parts[3])
+                if kind & 8 and len(parts) > 5:
+                    end = max(end, float(parts[5]))
+                elif kind & 128 and len(parts) > 5:
+                    end = max(end, float(parts[5].split(':')[0]))
+            except ValueError:
+                continue
+            last = end if last is None else max(last, end)
+    return main_bpm(reds, last)
+
+
+def osu_targets(path, opts, log=lambda m: None):
+    """Options.targets() for an existing .osu, without the original speed.
+
+    Returns (targets, audio file name), or None when the file cannot be read."""
+    try:
+        sections = read_osu(path)
+    except OSError as e:
+        log(f'[!] {os.path.basename(path)} could not be read ({e}). Skipping...')
+        return None
+    bpm = osu_bpm(sections) if opts.bpms else None
+    targets = [t for t in opts.targets(bpm, log, os.path.basename(path)) if t[0] != 1.0]
+    return targets, osu_field(sections, 'General', 'AudioFilename')
+
+
 def _scaled(text, rate, integer=True):
     try:
         value = float(text)
@@ -871,14 +1003,16 @@ def _scaled(text, rate, integer=True):
     return number(value / rate, integer)
 
 
-def rate_osu(path, rate, job, log=lambda m: None):
+def rate_osu(path, rate, job, log=lambda m: None, suffix=None, bpm=None):
     """Write a `rate` times faster copy of an existing .osu beside it.
 
     Only time is rescaled: hit objects keep their positions, sliders keep their
     lengths, and inherited (green) timing points keep their SV, which is relative to
-    the red line above them."""
+    the red line above them. `suffix` names the copy (" 1.2x" when left out), and `bpm`
+    is the target BPM it was made for, if any."""
     sections = read_osu(path)
-    suffix = f' {ratetag(rate)}x'
+    if suffix is None:
+        suffix = f' {ratetag(rate)}x'
 
     folder = os.path.dirname(path)
     audio = osu_field(sections, 'General', 'AudioFilename')
@@ -902,7 +1036,7 @@ def rate_osu(path, rate, job, log=lambda m: None):
         elif lines:
             #The format header. Stamp the copy so it can be found and cleaned up later.
             out.append(lines[0])
-            out.append(marker_line(rate, os.path.basename(path)))
+            out.append(marker_line(rate, os.path.basename(path), bpm))
             continue
 
         for stored in lines:
@@ -1055,7 +1189,7 @@ class Generated:
         self.version = head.get('Version', '')
         self.audio = head.get('AudioFilename', '')
         self.marked = bool(head.get('marker'))
-        found = RATE_SUFFIX.search(self.version)
+        found = RATE_SUFFIX.search(self.version) or MARKER_RATE.search(head.get('marker') or '')
         self.rate = float(found.group(1)) if found else None
         try:
             self.size = os.path.getsize(path)
@@ -1159,25 +1293,28 @@ def human(size):
 
 def run_rates(paths, opts, log=print, progress=None, cancelled=lambda: False):
     """Add rate difficulties to beatmaps that are already in the Songs folder."""
-    rates = [r for r in opts.rates if r != 1.0]
-    if not rates:
+    if not opts.wants_more():
         log('[X] Pick at least one rate. The original speed is already in your Songs folder.')
         return []
 
     job = Job(opts, log)
     created = []
 
+    #What to make of each difficulty. A BPM target is a different rate per difficulty.
+    plans = []
+    for path in paths:
+        found = osu_targets(path, opts, log)
+        if found and found[0]:
+            plans.append((path, *found))
+
     #Encode every rate of every song first so the pool can work on all of them at once.
     wanted = []
-    for path in paths:
-        try:
-            audio = osu_field(read_osu(path), 'General', 'AudioFilename')
-        except OSError:
-            continue
+    for path, targets, audio in plans:
         if audio:
-            wanted += [(os.path.join(os.path.dirname(path), audio), rate, True) for rate in rates]
+            src = os.path.join(os.path.dirname(path), audio)
+            wanted += [(src, rate, True) for rate, _, _ in targets]
 
-    total = len(dict.fromkeys(wanted)) + len(paths) * len(rates)
+    total = len(dict.fromkeys(wanted)) + sum(len(t) for _, t, _ in plans)
     done = 0
 
     def step(*_):
@@ -1188,13 +1325,13 @@ def run_rates(paths, opts, log=print, progress=None, cancelled=lambda: False):
 
     job.transcode(wanted, progress=lambda d, t: step(), cancelled=cancelled)
 
-    for path in paths:
-        for rate in rates:
+    for path, targets, _ in plans:
+        for rate, suffix, bpm in targets:
             if cancelled():
                 log('[X] Cancelled.')
                 return created
             try:
-                made = rate_osu(path, rate, job, log)
+                made = rate_osu(path, rate, job, log, suffix, bpm)
             except Exception as e:
                 log(f'[!] {os.path.basename(path)} at {ratetag(rate)}x failed ({e}). Skipping...')
             else:
@@ -1246,8 +1383,7 @@ def run_osz(archives, opts, outdir=None, log=print, progress=None, cancelled=lam
     kept as it was and the rate difficulties and their audio are added next to it. The
     result is a new file named `<name> (rates).osz`; the one that was dropped in is never
     touched."""
-    rates = [r for r in opts.rates if r != 1.0]
-    if not rates:
+    if not opts.wants_more():
         log('[X] Pick at least one rate. An .osz is only useful here for the rates made from it.')
         return []
 
@@ -1284,23 +1420,21 @@ def run_osz(archives, opts, outdir=None, log=print, progress=None, cancelled=lam
                     #stack suffixes ("Normal 1.2x 1.2x").
                     log(f'[!] {os.path.basename(path)} is already a rate difficulty. Skipping...')
                     continue
-                work[-1][2].append(path)
+                found = osu_targets(path, opts, log)
+                if found and found[0]:
+                    work[-1][2].append((path, *found))
 
             if not work[-1][2]:
                 log(f'[!] {os.path.basename(archive)} holds no difficulties to rate. Ignoring...')
 
         wanted = []
         for _, _, osus in work:
-            for path in osus:
-                try:
-                    audio = osu_field(read_osu(path), 'General', 'AudioFilename')
-                except OSError:
-                    continue
+            for path, targets, audio in osus:
                 if audio:
-                    wanted += [(os.path.join(os.path.dirname(path), audio), rate, True)
-                               for rate in rates]
+                    src = os.path.join(os.path.dirname(path), audio)
+                    wanted += [(src, rate, True) for rate, _, _ in targets]
 
-        total = len(dict.fromkeys(wanted)) + sum(len(o) for _, _, o in work) * len(rates)
+        total = len(dict.fromkeys(wanted)) + sum(len(t) for _, _, o in work for _, t, _ in o)
         done = 0
 
         def step(*_):
@@ -1313,13 +1447,13 @@ def run_osz(archives, opts, outdir=None, log=print, progress=None, cancelled=lam
 
         for archive, folder, osus in work:
             made = 0
-            for path in osus:
-                for rate in rates:
+            for path, targets, _ in osus:
+                for rate, suffix, bpm in targets:
                     if cancelled():
                         log('[X] Cancelled.')
                         return created
                     try:
-                        out = rate_osu(path, rate, job, log)
+                        out = rate_osu(path, rate, job, log, suffix, bpm)
                     except Exception as e:
                         log(f'[!] {os.path.basename(path)} at {ratetag(rate)}x failed ({e}). Skipping...')
                     else:
@@ -1427,11 +1561,15 @@ def _run_charts(inputs, opts, outdir=None, log=print, progress=None, cancelled=l
         log('[X] None of those files held a Key difficulty.')
         return created
 
+    #Worked out once per chart: a BPM target is a different rate for each of them.
+    targets = {path: opts.targets(chart.bpm, log, os.path.basename(path))
+               for path, (_, chart) in charts.items()}
+
     wanted = []
     for path, (_, chart) in charts.items():
         if chart.audio:
             src = os.path.join(os.path.dirname(path), chart.audio)
-            wanted += [(src, rate, False) for rate in opts.rates]
+            wanted += [(src, rate, False) for rate, _, _ in targets[path]]
 
     total = len(dict.fromkeys(wanted)) + len(charts)
     done = 0
@@ -1454,7 +1592,7 @@ def _run_charts(inputs, opts, outdir=None, log=print, progress=None, cancelled=l
                     log('[X] Cancelled.')
                     return created
                 chart = charts[path][1]
-                _, made, audios = job.convert(path, chart)
+                _, made, audios = job.convert(path, chart, targets[path])
                 step()
 
                 log(f'[O] Converted: {os.path.basename(path)}')
