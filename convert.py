@@ -26,6 +26,7 @@ try:
 
     if len(sys.argv) <= 1:
         print("(i) Drag .mc or .mcz/.zip files into this program to convert them to .osz!")
+        print("(i) Drag .osz files into it to make rate difficulties of them.")
         print("(i) Press any key to exit.")
         getch()
         sys.exit()

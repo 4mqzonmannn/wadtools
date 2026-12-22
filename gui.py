@@ -6,7 +6,6 @@ between runs, so a repeat conversion is just "add files, press Convert"."""
 
 import os
 import sys
-import glob
 import json
 import queue
 import threading
@@ -263,9 +262,9 @@ class App(ttk.Frame):
         ttk.Button(side, text='Remove', command=self.remove_selected).grid(sticky='ew', pady=(4, 0))
         ttk.Button(side, text='Clear', command=lambda: self.files.delete(0, 'end')).grid(sticky='ew', pady=(4, 0))
 
-        hint = ('.mc, .mcz and .zip. Drop them anywhere in this window, or onto the program icon.'
+        hint = ('.mc, .mcz, .zip and .osz. Drop them anywhere in this window, or onto the program icon.'
                 if DND_FILES else
-                '.mc, .mcz and .zip. You can also drop files onto the program icon.')
+                '.mc, .mcz, .zip and .osz. You can also drop files onto the program icon.')
         ttk.Label(box, text=hint, foreground='#666').grid(row=1, column=0, columnspan=3,
                                                           sticky='w', pady=(6, 0))
 
@@ -284,7 +283,7 @@ class App(ttk.Frame):
         self.songsdir.grid(row=0, column=1, sticky='ew', padx=(6, 6))
         self.songsdir.insert(0, self.saved.get('songsdir') or core.find_songs())
         ttk.Button(top, text='Browse…', command=self.pick_songs).grid(row=0, column=2)
-        ttk.Button(top, text='Reload', command=self.load_mapsets).grid(row=0, column=3, padx=(4, 0))
+        ttk.Button(top, text='Reload', command=self.reload_songs).grid(row=0, column=3, padx=(4, 0))
 
         find = ttk.Frame(box)
         find.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(6, 4))
@@ -507,6 +506,30 @@ class App(ttk.Frame):
             self.songsdir.insert(0, folder)
             self.load_mapsets()
 
+    def reload_songs(self):
+        """Read the Songs folder again without losing the place in it.
+
+        Rebuilding the list drops the selection, and Follow osu! only acts when osu!'s
+        choice changes, so it has to be put back here."""
+        picked = self.mapsets.curselection()
+        mapset = self.shown[picked[0]] if picked else None
+        diffs = {self.diffpaths[n] for n in self.diffs.curselection()}
+
+        self.load_mapsets()
+        if self.follow.get() and self.grab_selection(quiet=True):
+            return
+        if mapset not in self.shown:
+            return
+        n = self.shown.index(mapset)
+        self.mapsets.selection_clear(0, 'end')
+        self.mapsets.selection_set(n)
+        self.mapsets.see(n)
+        self.show_difficulties()
+        for i, path in enumerate(self.diffpaths):
+            if path in diffs:
+                self.diffs.selection_set(i)
+                self.diffs.see(i)
+
     def load_mapsets(self):
         folder = self.songsdir.get().strip()
         self.allmapsets = []
@@ -536,7 +559,7 @@ class App(ttk.Frame):
         if not picked:
             return
         folder = os.path.join(self.songsdir.get().strip(), self.shown[picked[0]])
-        for path in sorted(glob.glob(os.path.join(folder, '*.osu')), key=str.lower):
+        for path in sorted(core.files_in(folder, '*.osu'), key=str.lower):
             version, _ = core.osu_summary(path)
             self.diffs.insert('end', version)
             self.diffpaths.append(path)
@@ -633,7 +656,7 @@ class App(ttk.Frame):
     # ------------------------------------------------------------------- files
 
     def add(self, path):
-        if os.path.splitext(path)[1].lower() not in ('.mc', '.mcz', '.zip'):
+        if os.path.splitext(path)[1].lower() not in ('.mc', '.mcz', '.zip', '.osz'):
             return
         if path not in self.files.get(0, 'end'):
             self.files.insert('end', path)
@@ -671,12 +694,13 @@ class App(ttk.Frame):
         if added:
             self.log(f'(i) Added {added} file(s).')
         else:
-            self.log('[!] Nothing dropped that this program converts (.mc, .mcz, .zip).')
+            self.log('[!] Nothing dropped that this program converts (.mc, .mcz, .zip, .osz).')
 
     def pick_files(self):
         for f in filedialog.askopenfilenames(
-                title='Add Malody charts',
-                filetypes=[('Malody charts', '*.mc *.mcz *.zip'), ('All files', '*.*')]):
+                title='Add Malody charts or osu! mapsets',
+                filetypes=[('Malody charts / osu! mapsets', '*.mc *.mcz *.zip *.osz'),
+                           ('All files', '*.*')]):
             self.add(f)
 
     def pick_folder(self):
@@ -819,7 +843,7 @@ class App(ttk.Frame):
         else:
             inputs = list(self.files.get(0, 'end'))
             if not inputs:
-                messagebox.showinfo('Nothing to convert', 'Add some .mc, .mcz or .zip files first.')
+                messagebox.showinfo('Nothing to convert', 'Add some .mc, .mcz, .zip or .osz files first.')
                 return
 
         opts = core.Options(rates=self.chosen_rates(),

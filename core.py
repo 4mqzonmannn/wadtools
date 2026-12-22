@@ -11,14 +11,15 @@ import glob
 import json
 import re
 import bisect
+import hashlib
 import zipfile
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from shutil import rmtree, which
 
-VERSION = 'Final-fork9'
-DATE = 'September 3rd, 2026'
+VERSION = 'Final-fork12'
+DATE = 'November 29th, 2026'
 
 MODE_KEY = 0            #Malody's mode id for Key (the only one osu!mania can hold)
 SUBDIVISIONS = 48       #Malody's effect grid: 48 steps per beat
@@ -45,6 +46,40 @@ def sanitize(name):
 
 def ratetag(rate):
     return f'{rate:g}'
+
+
+def files_in(folder, pattern):
+    """The files in `folder` matching `pattern`, with the folder's own name taken as it is.
+
+    Mapset folders are full of '[' and ']', which a bare glob reads as a character class,
+    so "... [Kyoro] - Mochio-" came back as holding no difficulties at all."""
+    return glob.glob(os.path.join(glob.escape(folder), pattern))
+
+
+MAX_PATH = 259      #the longest path Windows, and so osu!, can be relied on to open
+MAX_NAME = 255      #the longest single file name
+
+
+def fit_path(folder, head, tail, ext):
+    """`folder/head + tail + ext`, with `head` cut short if that would be too long to open.
+
+    `tail` (the rate) is always kept. A short hash of the full name goes in where the cut
+    was made, so two difficulties that only differ past that point cannot overwrite each
+    other, and running the same one again still lands on the same file."""
+    def width(text):
+        return len(text.encode('utf-16-le', 'surrogatepass')) // 2     #as Windows counts
+
+    name = head + tail + ext
+    room = min(MAX_PATH - width(os.path.abspath(folder)) - 1, MAX_NAME)
+    if width(name) <= room:
+        return os.path.join(folder, name)
+
+    mark = '~' + hashlib.sha1(name.encode('utf-8', 'surrogatepass')).hexdigest()[:6]
+    keep = head
+    while keep and width(keep + mark + tail + ext) > room:
+        keep = keep[:-1]
+    #With the folder alone already too long nothing can help: the write fails and says so.
+    return os.path.join(folder, keep.rstrip(' .') + mark + tail + ext)
 
 
 #Stamped into every rate difficulty this program writes, so they can be found again and
@@ -432,7 +467,7 @@ class Job:
         #Stay in the source container when not converting to mp3, but only if we know how
         #to encode into it. Anything exotic becomes an mp3 rather than a broken file.
         ext = '.mp3' if (self.opts.tomp3 or srcext not in ENCODERS) else srcext
-        out = os.path.join(os.path.dirname(src), f'{stem}{suffix}{ext}')
+        out = fit_path(os.path.dirname(src), stem, suffix, ext)
 
         key = os.path.normcase(os.path.abspath(out))
         with self.lock:
@@ -621,7 +656,7 @@ def find_songs():
         if not base or not os.path.isdir(base):
             continue
         #osu! can be told to keep its songs somewhere else entirely.
-        for cfg in glob.glob(os.path.join(base, 'osu!.*.cfg')):
+        for cfg in files_in(base, 'osu!.*.cfg'):
             try:
                 with open(cfg, encoding='utf-8', errors='ignore') as fp:
                     for stored in fp:
@@ -670,20 +705,19 @@ class OsuMemory:
     # -- process plumbing --------------------------------------------------
 
     @staticmethod
-    def _pid():
+    def _pids():
+        """Every process called osu!.exe, which is not always just the one being played."""
         try:
             out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq osu!.exe', '/FO', 'CSV', '/NH'],
                                  capture_output=True, text=True, creationflags=NOWINDOW).stdout
         except OSError:
-            return None
+            return []
+        found = []
         for stored in out.splitlines():
             parts = [p.strip('"') for p in stored.split('","')]
-            if len(parts) > 1 and parts[0].lower() == 'osu!.exe':
-                try:
-                    return int(parts[1])
-                except ValueError:
-                    return None
-        return None
+            if len(parts) > 1 and parts[0].lower() == 'osu!.exe' and parts[1].isdigit():
+                found.append(int(parts[1]))
+        return found
 
     def _alive(self):
         """Is the handle we already hold still a running osu!?
@@ -696,21 +730,27 @@ class OsuMemory:
             return False
         return code.value == 259  #STILL_ACTIVE
 
+    def _open(self, pid):
+        return _k32().OpenProcess(self.PROCESS_QUERY_INFORMATION | self.PROCESS_VM_READ, False, pid)
+
     def _attach(self):
         #Looking the pid up means spawning tasklist, which is far too slow to do on
         #every poll, so only go looking when there is no live handle already.
         if self._alive():
             return True
-        pid = self._pid()
-        if pid is None:
-            self._detach()
-            return False
         self._detach()
-        handle = _k32().OpenProcess(self.PROCESS_QUERY_INFORMATION | self.PROCESS_VM_READ, False, pid)
-        if not handle:
-            return False
-        self.pid, self.handle, self.sig = pid, handle, None
-        return True
+        #An osu! that failed to shut down can sit in the process list for days, ahead of
+        #the one actually running, so take the first that holds what is being looked for.
+        for pid in self._pids():
+            handle = self._open(pid)
+            if not handle:
+                continue
+            self.pid, self.handle = pid, handle
+            self.sig = self._scan()
+            if self.sig is not None:
+                return True
+            self._detach()
+        return False
 
     def _detach(self):
         if self.handle:
@@ -764,10 +804,6 @@ class OsuMemory:
         """What osu! has selected right now, or None if it cannot be read."""
         if ctypes is None or not self._attach():
             return None
-        if self.sig is None:
-            self.sig = self._scan()
-            if self.sig is None:
-                return None
 
         beatmap = self._int32(self._int32(self.sig - 0xC) or 0)
         found = {}
@@ -779,6 +815,7 @@ class OsuMemory:
             #osu! restarted or moved: the cached address is stale, so look again once.
             self.sig = self._scan()
             if self.sig is None:
+                self._detach()      #this process is no use any more, so look afresh next time
                 return None
             beatmap = self._int32(self._int32(self.sig - 0xC) or 0)
             if not beatmap:
@@ -938,12 +975,13 @@ def rate_osu(path, rate, job, log=lambda m: None):
 
     #An .osb is shared by every difficulty in the folder, so rescaling it would throw the
     #original out of sync. It has to be left alone, and it will not follow the new speed.
-    if glob.glob(os.path.join(folder, '*.osb')):
+    if files_in(folder, '*.osb'):
         log(f'[!] This mapset has an .osb storyboard, which is shared with the original '
             f'difficulty and cannot be rescaled. It will drift out of sync.')
 
-    target = os.path.join(folder, f'{sanitize(artist)} - {sanitize(title)} '
-                                  f'({sanitize(creator)}) [{sanitize(version + suffix)}].osu')
+    target = fit_path(folder, f'{sanitize(artist)} - {sanitize(title)} '
+                              f'({sanitize(creator)}) [{sanitize(version)}',
+                      f'{suffix}]', '.osu')
     with open(target, 'w', encoding='utf-8') as fp:
         fp.write('\n'.join(out))
         fp.write('\n')
@@ -1044,7 +1082,7 @@ def find_generated(songs, log=lambda m: None, progress=None, cancelled=lambda: F
     for n, folder in enumerate(folders, 1):
         if cancelled():
             break
-        for path in glob.glob(os.path.join(folder, '*.osu')):
+        for path in files_in(folder, '*.osu'):
             head = osu_head(path)
             version = head.get('Version', '')
             if head.get('marker') or RATE_SUFFIX.search(version):
@@ -1066,7 +1104,7 @@ def audio_waste(items):
     for folder in {g.folder for g in items}:
         wanted = {g.audio for g in items if g.folder == folder and g.audio}
         still = set()
-        for path in glob.glob(os.path.join(folder, '*.osu')):
+        for path in files_in(folder, '*.osu'):
             if os.path.normcase(path) in doomed:
                 continue
             still.add(osu_head(path).get('AudioFilename', ''))
@@ -1098,7 +1136,7 @@ def delete_generated(items, log=print, audio=True):
         #its audio, so check once more rather than trusting the earlier scan.
         folder = os.path.dirname(path)
         name = os.path.basename(path)
-        if any(osu_head(p).get('AudioFilename') == name for p in glob.glob(os.path.join(folder, '*.osu'))):
+        if any(osu_head(p).get('AudioFilename') == name for p in files_in(folder, '*.osu')):
             continue
         try:
             os.remove(path)
@@ -1170,8 +1208,166 @@ def run_rates(paths, opts, log=print, progress=None, cancelled=lambda: False):
     return created
 
 
+def unique_path(path):
+    """`path`, or `path (2)`, `path (3)`... when that is already taken.
+
+    Used for anything this program writes beside a file it was given, so the input is
+    never overwritten."""
+    if not os.path.exists(path):
+        return path
+    stem, ext = os.path.splitext(path)
+    n = 2
+    while os.path.exists(f'{stem} ({n}){ext}'):
+        n += 1
+    return f'{stem} ({n}){ext}'
+
+
+#Containers that are already compressed. Deflating them again costs time for nothing.
+_STORED = {'.mp3', '.ogg', '.opus', '.m4a', '.flac', '.jpg', '.jpeg', '.png',
+           '.mp4', '.avi', '.flv', '.webm', '.mkv'}
+
+
+def pack_folder(folder, target):
+    """Zip everything under `folder` into `target`, keeping the relative layout."""
+    with zipfile.ZipFile(target, 'w') as osz:
+        for path in sorted(walk(folder)):
+            entry = os.path.relpath(path, folder).replace(os.sep, '/')
+            kind = (zipfile.ZIP_STORED if os.path.splitext(path)[1].lower() in _STORED
+                    else zipfile.ZIP_DEFLATED)
+            osz.write(path, entry, compress_type=kind)
+    return target
+
+
+def run_osz(archives, opts, outdir=None, log=print, progress=None, cancelled=lambda: False):
+    """Add rate difficulties to existing .osz mapsets and write them out as new .osz files.
+
+    An .osz is an ordinary beatmap that has been zipped, so it goes through the same
+    rescaling as a mapset in the Songs folder (rate_osu). Everything in the original is
+    kept as it was and the rate difficulties and their audio are added next to it. The
+    result is a new file named `<name> (rates).osz`; the one that was dropped in is never
+    touched."""
+    rates = [r for r in opts.rates if r != 1.0]
+    if not rates:
+        log('[X] Pick at least one rate. An .osz is only useful here for the rates made from it.')
+        return []
+
+    job = Job(opts, log)
+    created = []
+    work = []      #(archive, folder, [.osu paths]) for everything that opened
+
+    def finish():
+        job.cleanup()
+        if opts.compress:
+            for _, folder, _ in work:
+                rmtree(folder, ignore_errors=True)
+
+    try:
+        for archive in archives:
+            where = outdir or os.path.dirname(os.path.abspath(archive))
+            os.makedirs(where, exist_ok=True)
+            stem = sanitize(os.path.splitext(os.path.basename(archive))[0])
+            folder = unique_path(os.path.join(where, stem))
+            try:
+                with zipfile.ZipFile(archive) as z:
+                    z.extractall(folder)
+            except (zipfile.BadZipFile, OSError) as e:
+                log(f'[!] {os.path.basename(archive)} could not be opened ({e}). Ignoring...')
+                rmtree(folder, ignore_errors=True)
+                continue
+
+            work.append((archive, folder, []))
+            for path in sorted(walk(folder)):
+                if os.path.splitext(path)[1].lower() != '.osu':
+                    continue
+                if osu_head(path).get('marker'):
+                    #Already a rate difficulty from this program; rating it again would
+                    #stack suffixes ("Normal 1.2x 1.2x").
+                    log(f'[!] {os.path.basename(path)} is already a rate difficulty. Skipping...')
+                    continue
+                work[-1][2].append(path)
+
+            if not work[-1][2]:
+                log(f'[!] {os.path.basename(archive)} holds no difficulties to rate. Ignoring...')
+
+        wanted = []
+        for _, _, osus in work:
+            for path in osus:
+                try:
+                    audio = osu_field(read_osu(path), 'General', 'AudioFilename')
+                except OSError:
+                    continue
+                if audio:
+                    wanted += [(os.path.join(os.path.dirname(path), audio), rate, True)
+                               for rate in rates]
+
+        total = len(dict.fromkeys(wanted)) + sum(len(o) for _, _, o in work) * len(rates)
+        done = 0
+
+        def step(*_):
+            nonlocal done
+            done += 1
+            if progress:
+                progress(done, total)
+
+        job.transcode(wanted, progress=lambda d, t: step(), cancelled=cancelled)
+
+        for archive, folder, osus in work:
+            made = 0
+            for path in osus:
+                for rate in rates:
+                    if cancelled():
+                        log('[X] Cancelled.')
+                        return created
+                    try:
+                        out = rate_osu(path, rate, job, log)
+                    except Exception as e:
+                        log(f'[!] {os.path.basename(path)} at {ratetag(rate)}x failed ({e}). Skipping...')
+                    else:
+                        made += 1
+                        log(f'[O] Created: {os.path.basename(out)}')
+                    step()
+
+            if not made:
+                continue
+            if opts.compress:
+                where = outdir or os.path.dirname(os.path.abspath(archive))
+                stem = sanitize(os.path.splitext(os.path.basename(archive))[0])
+                target = unique_path(os.path.join(where, f'{stem} (rates).osz'))
+                pack_folder(folder, target)
+                log(f'[O] Packed: {os.path.basename(target)}')
+                created.append(target)
+            else:
+                created.append(folder)
+    finally:
+        finish()
+
+    return created
+
+
 def run(inputs, opts, outdir=None, log=print, progress=None, cancelled=lambda: False):
-    """Convert every input and return the list of .osz files created.
+    """Convert every input and return the list of files created.
+
+    `inputs` is a mix of .mc files, .mcz/.zip Malody archives and .osz mapsets. Malody
+    charts are converted to .osz (see _run_charts); an .osz is given the chosen rates."""
+    oszs, others = [], []
+    for x in inputs:
+        if os.path.isfile(x) and os.path.splitext(x)[1].lower() == '.osz':
+            oszs.append(x)
+        else:
+            others.append(x)
+
+    created = []
+    if oszs:
+        created += run_osz(oszs, opts, outdir, log, progress, cancelled)
+        if cancelled():
+            return created
+    if others or not oszs:
+        created += _run_charts(others, opts, outdir, log, progress, cancelled)
+    return created
+
+
+def _run_charts(inputs, opts, outdir=None, log=print, progress=None, cancelled=lambda: False):
+    """Convert Malody charts and return the list of .osz files created.
 
     `inputs` is a mix of .mc files and .mcz/.zip archives. Loose .mc files are packed
     together into one mapset, while each archive becomes a mapset of its own."""
@@ -1189,7 +1385,7 @@ def run(inputs, opts, outdir=None, log=print, progress=None, cancelled=lambda: F
             log(f'[!] {os.path.basename(x)} is not a supported file type. Ignoring...')
 
     if not loose and not archives:
-        log('[X] None of those files are supported. This program accepts .mc, .mcz and .zip.')
+        log('[X] None of those files are supported. This program accepts .mc, .mcz, .zip and .osz.')
         return []
 
     if outdir is None:

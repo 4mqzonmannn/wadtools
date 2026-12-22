@@ -14,9 +14,14 @@ program, so this fork keeps it working and adds rate difficulties.
 
 ### Convert Malody charts
 
-**Drop .mc / .mcz / .zip files anywhere on the window** (or onto the program icon), or
-use **Add files…**. Pick your rates, press **Convert**, and run the .osz files that come
+**Drop .mc / .mcz / .zip / .osz files anywhere on the window** (or onto the program icon),
+or use **Add files…**. Pick your rates, press **Convert**, and run the .osz files that come
 out. Dropping a folder adds every chart inside it.
+
+An **.osz** is an osu! mapset that already exists, so it is not converted from Malody:
+every difficulty in it gets the rates you picked, and the result is written as a new
+`<name> (rates).osz` holding the original difficulties, the new ones and their sped-up
+audio. The .osz you dropped is never overwritten, and picking no rate does nothing for it.
 
 The **Tags** box under Options fills in the beatmap's `Tags` field. Left empty, converted
 charts get no tags, and rate difficulties of existing maps keep the tags they already had.
@@ -98,6 +103,21 @@ This might cause some unexpected and possibly disappointing consequences, such a
 * Rate difficulties only rescale time. HP and OD are left at the values the original chart converted to.
 
 ## Changelog
+
+### **vFinal-fork12**
+
+* **Fixed *Reload* dropping the selection.** The mapset and difficulties stay selected, and with *Follow osu!* on, osu!'s current difficulty is picked again
+
+### **vFinal-fork11**
+
+* **Fixed mapsets with `[` or `]` in their folder name showing no difficulties**, so they could not be rated, and cleanup did not see them
+* **Fixed rating long-named maps failing.** When the new file's path would pass Windows' 260 character limit, the file name is cut short (the rate is kept, and the difficulty name inside the map is unchanged)
+* **Fixed *Follow osu!* reading nothing when an old osu! process that never finished closing was still around.** Every osu! process is now tried
+
+### **vFinal-fork10**
+
+* **.osz files can be opened.** Drop one in (or use *Add files…*) and every difficulty in it gets the rates you picked, written as a new `<name> (rates).osz` beside it. Previously only .mc, .mcz and .zip were accepted, and an .osz was ignored
+* A difficulty inside an .osz that is already a rate difficulty from this program is skipped, so rates do not stack (`Normal 1.2x 1.2x`)
 
 ### **vFinal-fork8**
 
